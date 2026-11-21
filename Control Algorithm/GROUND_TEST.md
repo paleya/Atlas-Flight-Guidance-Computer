@@ -1,42 +1,44 @@
-# Control ground test
+# Control bench test
 
-Goal: show on the ground that the control algorithm works on Atlas once it is activated.
+Goal: show on the bench, without flying, that the whole control path works on Atlas, and that the processor has the time to run it. The path is:
 
-- The tabs must move the right way, by the right amount, for a real rotation measured by the real gyro.
-- The processor must have the time to run it.
+- real sensors → EKF → attitude/ADRC control → CFD allocation → four servos.
 
-There are **no flight stages** and **no state estimation**. Control is armed after calibration, and its inputs come from the sensor stand-in (see [State Estimation](../State%20Estimation/readme_state_estimation.md#stand-in-which-sensor-gives-which-input)).
+There are **no flight stages**.
 
-## What the test firmware does
+## 1. On the laptop first
 
-This new repository has no board platform yet (drivers, RTOS, PWM). The flashable image is therefore built from the original firmware repository. It compiles the same control, CFD and stand-in files that are in this branch.
+```sh
+sh "Control Algorithm/tests/run_tests.sh"
+```
 
-- Repository: <https://github.com/Amigoyith/Atlas-Flight-Guidance-Computer>, branch `fin-tab-control`
-- Preset: `FinGroundTest`
+The run must end with `fin control tests passed`. It also prints the bench tables used below.
 
-On power-up:
+## 2. The bench firmware
 
-1. **Servos stiff at 0°** once outputs are permitted (all sensors running, servo rail in range).
-2. **Direction check:** 2 s later, every tab goes to **+5° for 2 s**, then back to 0°.
-3. **Calibration:** the stand-in averages the gyro bias and the "up" direction over still samples. After 2 s still, control is **ARMED** and calibration freezes.
-4. **Control runs continuously** at 100 Hz, with these inputs:
+This repository has no board platform yet (drivers, RTOS, PWM). The flashable image is therefore built from the original firmware, which compiles these same files:
 
-   | Input | Comes from |
-   |---|---|
-   | Roll rate | LSM6DSV16B gyro along the nose axis |
-   | Altitude | MS5611 pressure altitude |
-   | Airspeed | Fixed 100 m/s (the real airspeed on the bench is 0, and the CFD starts at 50 m/s) |
+- Repository: <https://github.com/Amigoyith/Atlas-Flight-Guidance-Computer>, branch `fin-tab-control`.
+- Preset: `FinGroundTest`.
 
-   **Integral gain is 0.** The tabs cannot change the spin on the bench, because there is no air, so an integrator would only wind up. The response is proportional: deflection follows the spin rate.
+What the `FinGroundTest` image does:
 
-Everything goes to the ground station over LoRa and to the SD card (`FLTnnnn.BIN`) at 10 Hz.
+1. **Servos stiff at 0°** once outputs are permitted (sensors running, servo rail in range).
+2. **Pad fin check**, 2 s later: fin 0, 1, 2, 3 in turn go to **+5° for 1.5 s** each. This checks order and direction.
+3. **EKF alignment:** 1 s with the rocket still, nose up.
+4. **ARMED:** control runs continuously, using:
+   - the EKF estimate, with the airspeed replaced by **100 m/s** (the real one on the bench is 0, and the CFD starts at 50 m/s);
+   - pitch/yaw active, so tilting exercises the four-fin allocation;
+   - the observer's disturbance cancellation off. Without air the tabs cannot move the rocket, so it would only wind up. The tabs therefore follow the current rate and tilt and do not integrate.
 
-## Setup
+Everything goes to the ground station over LoRa, and to the SD card (`FLTnnnn.BIN`) at 10 Hz.
+
+## 3. Setup
 
 - **Safety:** pyro loads disconnected, J5 open, hands and cables clear of the tabs.
-- **Hardware:** Atlas in the rocket (or on a fixture) in its flight orientation, with the four fin servos on PCB PWM 7, 8, 1 and 2. Battery on.
-- **Ground station:** a second Atlas with an RFD900x running Bringup or ServoBench. The laptop dashboard comes from the original repository: **Start Atlas Dashboard.cmd → Remote Atlas → Flight state**.
-- **Build and flash** (in the original repository, PowerShell, STM32 bundle on PATH as in its `docs/GROUND_TEST.md`):
+- **Hardware:** Atlas in the rocket in its flight orientation. Four fin servos on PCB PWM 7, 8, 1, 2. Battery on.
+- **Ground station:** a second Atlas with an RFD900x (Bringup or ServoBench image). The laptop dashboard comes from the original repository: **Start Atlas Dashboard.cmd → Remote Atlas → Flight state**.
+- **Build and flash,** in the original repository (PowerShell, STM32 bundle on PATH as in its `docs/GROUND_TEST.md`):
 
   ```powershell
   cmake --preset FinGroundTest
@@ -45,42 +47,48 @@ Everything goes to the ground station over LoRa and to the SD card (`FLTnnnn.BIN
   & "$env:LOCALAPPDATA\stm32cube\bundles\programmer\2.23.0\bin\STM32_Programmer_CLI.exe" -c port=USB1 -d build\FinGroundTest\Atlas.hex -v
   ```
 
-  Release BOOT0 and power-cycle. The dashboard's **Flight program** row must say **GROUND TEST**.
+  Release BOOT0 and power-cycle. **Flight program** must say **GROUND TEST**.
 
-## Procedure and pass criteria
+## 4. Procedure and pass criteria
 
-Keep the rocket **nose-up and still** at power-on. The nose axis is learned from gravity, so it must point up during calibration.
+Keep the rocket **nose-up and still** at power-on: the EKF learns the nose axis from gravity.
 
 | # | Step | Pass |
 |---|---|---|
-| 1 | Power on, keep still | Tabs stiff at 0°; **Flight program**: `GROUND TEST · … not armed yet` |
-| 2 | Direction check (about 2 s after the servos stiffen) | From above, every tab's **trailing edge moves counterclockwise** to +5° for 2 s. Write down any tab that moves clockwise |
-| 3 | Wait | **Flight program**: `GROUND TEST · no flight stages · control ARMED`; **Fin tabs**: `ACTIVE · 0.00 °` (within ±0.2°) |
-| 4 | Turn the rocket slowly **counterclockwise** (seen from above) about its long axis | **Roll rate** positive. All four tabs deflect **positive**, so their trailing edges move counterclockwise, the same way as the turn. The size follows the table below |
-| 5 | Turn it **clockwise** | Roll rate negative, all tabs deflect the other way |
-| 6 | Stop turning | Tabs return to 0° (no integrator) |
-| 7 | Tilt it without turning about the long axis | Tabs stay near 0° (only roll is controlled) |
-| 8 | Read **Roll moment requested / from CFD** while turning steadily | The two values agree (the CFD inverse is exact) unless the tabs are at ±10° (**SATURATED**) |
-| 9 | Read **Control compute (480 MHz)** | Worst well under 10000 µs; note the cycles |
+| 1 | Power on, keep still | Tabs stiff at 0°; **EKF** row reaches `aligned` |
+| 2 | Pad fin check | The moving tab steps **counterclockwise** around the rocket (seen from above), and each tab's **trailing edge moves counterclockwise** |
+| 3 | Wait | `control ARMED`; **Fin tabs** `ACTIVE`, all within ±0.3°; EKF tilt σ under 2° |
+| 4 | Turn the rocket slowly **counterclockwise** (from above) about its long axis | Roll rate positive; **all four tabs equal and positive**, trailing edges moving the same way as the turn; size as below |
+| 5 | Turn it **clockwise** | All four negative |
+| 6 | Stop, hold upright | Tabs back to 0° |
+| 7 | Tip the nose about 2° toward **fin 1**, hold | **Fins 0 and 2** deflect in opposite directions (about 5°); fins 1 and 3 near 0 |
+| 8 | Tip toward **fin 0** | **Fins 1 and 3** deflect in opposite directions; fins 0 and 2 near 0 |
+| 9 | Read **Moment requested** and **Moment from CFD** while turning steadily | They agree unless SATURATED |
+| 10 | Read **Control compute** | Step, probe and EKF worst all far below 10000 µs |
 
-Expected deflection at 100 m/s (same numbers as the host test prints):
+Expected deflection at 100 m/s (from the host test):
 
 | Turn rate | 10 °/s | 30 °/s | 60 °/s | 90 °/s | 180 °/s |
 |---|---|---|---|---|---|
-| Deflection, all four tabs | 0.4° | 1.25° | 2.7° | 4.3° | 10° (limit) |
+| All four tabs | 0.5° | 1.5° | 3.1° | 4.9° | 10° (limit) |
 
-**If a tab moves the wrong way** (step 2 or 4): flip its servo sign (`flight_direction[]` in the original repository's `App/flight/atlas_flight_app.c`, i.e. `servo_us_per_deg[i]`), rebuild and repeat. If the **whole set** moves the wrong way in step 4 but right in step 2, the roll-rate sign is wrong (gyro axis or mounting). Stop and report it; do not flip the servos.
+| Nose tipped toward fin 1 | 1° | 2° | 5° |
+|---|---|---|---|
+| Fin 0 / fin 2 | −2.2° / +2.2° | −4.9° / +4.8° | −10° / +10° |
 
-**If the tabs creep at rest:** the gyro bias was learned while the rocket moved. Power-cycle and keep it still for the first few seconds.
+**If something is wrong:**
 
-## Compute
+| Symptom | Cause | Fix (original repository, `App/flight/atlas_flight_app.c`) |
+|---|---|---|
+| Step 2: wrong order | Channel order | Reorder `flight_channel[]` |
+| Step 2: a tab moves clockwise | Servo direction | Flip its `flight_direction[]` |
+| Step 4: all tabs wrong, step 2 right | Roll-rate sign (gyro or mounting) | Stop and report; do not flip servos |
+| Step 7 moves fins 1/3 instead of 0/2 | IMU axis toward fin 0 is wrong | Set `flight_fin0_axis_imu` |
+| Tabs creep at rest | EKF aligned while moving | Power-cycle; keep still |
 
-The **Control compute** row shows two measurements:
+## 5. Compute stress
 
-- the real control step (cycles: last and worst);
-- the "probe": full CFD control steps run on a scratch copy every 10 ms, timed with the Cortex-M7 cycle counter (480 cycles = 1 µs).
-
-For a stress test, build the original repository's `ComputeStress` preset (100 probe steps every 10 ms; bench only).
+Build preset `ComputeStress`, which runs 100 full control steps every 10 ms (bench only).
 
 | Check | Pass |
 |---|---|
@@ -88,19 +96,19 @@ For a stress test, build the original repository's `ComputeStress` preset (100 p
 | **Control step** worst | Under 10000 µs |
 | Late 100 Hz cycles | None in the errors row |
 
-Probe cycles ÷ 100 = the cost of one full control step.
+Probe cycles ÷ 100 = the cost of one full control step (480 cycles = 1 µs).
 
 ## Results sheet
 
 | Step | Result | Initials |
 |---|---|---|
-| Image shows GROUND TEST | | |
-| Direction check: PWM 7 / 8 / 1 / 2 (CCW / CW) | | |
-| Armed, tabs at rest (°) | | |
-| CCW turn: roll rate sign, tab direction | | |
-| CW turn: roll rate sign, tab direction | | |
-| Deflection at about 30 °/s (°) | | |
-| Tilt only: tabs (°) | | |
+| Image shows GROUND TEST; EKF aligned | | |
+| Pad fin check: order CCW; directions PWM 7 / 8 / 1 / 2 | | |
+| Armed, tabs at rest (°), EKF tilt σ | | |
+| CCW turn: roll sign, tab signs, deflection at ~30 °/s | | |
+| CW turn: roll sign, tab signs | | |
+| Tilt toward fin 1: pair that moved, deflection | | |
+| Tilt toward fin 0: pair that moved | | |
 | Requested vs CFD moment agree | | |
-| Control compute worst (cycles) | | |
-| Stress: probe ×100 worst (cycles), control step worst (µs) | | |
+| Compute worst: step / probe / EKF (µs) | | |
+| Stress: probe ×100 worst, control step worst | | |

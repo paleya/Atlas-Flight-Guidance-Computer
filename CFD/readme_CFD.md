@@ -35,7 +35,7 @@ There are 189 terms in all, up to d⁴, V⁵ and h¹.
 | Altitude | 100, 700, 1400 m MSL |
 | Angle of attack, sideslip | 0 |
 
-**How control uses it.** See [`Control Algorithm/readme_control_algorithm.md`](../Control%20Algorithm/readme_control_algorithm.md#the-cfd-model-in-c).
+**How control uses it.** See [`Control Algorithm/readme_control_algorithm.md`](../Control%20Algorithm/readme_control_algorithm.md#cfd-allocation).
 
 - Outside the sampled range the polynomials are not valid. Airspeed and altitude are clamped, and the clamp is flagged.
 - Only positive deflections were simulated. The code assumes a mirror-symmetric fin and tab:

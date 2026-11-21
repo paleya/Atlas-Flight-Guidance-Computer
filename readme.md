@@ -5,24 +5,23 @@ Currently, interpretation on the original flight guidance computer code is being
 
 Source: [`Atlas-Flight-Guidance-Computer`](https://github.com/smichaelson/Atlas-Flight-Guidance-Computer)
 
-## Branch `ground-test`: fin-tab control, testable on the ground
+## Branch `ground-test`: fin-tab control and state estimation, testable on the bench
 
-This branch adds the **control algorithm** for the fin-tab test flight (stop the roll), in a form that can be tested on Atlas **before** flight stages and state estimation exist. It contains no flight-stage logic; Flight Stage Control (another group) will decide when control is enabled.
+This branch adds the **control algorithm** for the fin tabs and a **reference EKF** for its inputs, in a form that can be tested on Atlas before the flight-stage logic exists (that is another group's work).
 
 | Folder | Added here |
 |---|---|
-| [`Control Algorithm/`](Control%20Algorithm/readme_control_algorithm.md) | Roll-rate PID → desired roll moment → CFD inverse → four fin-tab deflections and servo pulses; host tests; the [ground test procedure](Control%20Algorithm/GROUND_TEST.md) |
+| [`Control Algorithm/`](Control%20Algorithm/readme_control_algorithm.md) | Attitude controller with ADRC rate loops, outputting desired moments and forces (vehicle inertia and CG); CFD allocation over the four tabs; servo pulses; host tests with a CFD-driven rocket simulator; the [bench test](Control%20Algorithm/GROUND_TEST.md) |
+| [`State Estimation/`](State%20Estimation/readme_state_estimation.md) | The **contract** control reads (`AtlasStateEstimate`: attitude, rates, velocity, position, airspeed, altitude, uncertainties) and a 15-state **error-state EKF** fusing LSM6DSV16B, ADXL375, MS5611, GNSS and (optionally) MMC5983MA |
 | [`CFD/`](CFD/readme_CFD.md) | The CFD fin-load fit and the script that generates its C table |
-| [`State Estimation/`](State%20Estimation/readme_state_estimation.md) | The **contract** control reads (`AtlasStateEstimate`: roll rate, airspeed, altitude, …) and a sensor-direct **stand-in** that fills it until the EKF exists; which sensor gives which input |
-
-How the pieces fit:
 
 ```
-Sensors ──► State Estimation ──► AtlasStateEstimate ──► Control Algorithm ──► 4 servo pulses
-            (stand-in now,        (contract: frames,        (PID → moment →
-             EKF later)            units, valid bits)         CFD inverse)
-                                                      ▲
-                               Flight Stage Control ──┘ enable (coast only; armed on the ground test)
+Sensors ──► EKF ──► AtlasStateEstimate ──► attitude + ADRC ──► desired moments ──► CFD allocation ──► 4 servo pulses
+                    (contract)                                                     (4 fins, limits)
+                                     ▲
+              Flight Stage Control ──┘ enable (coast in flight; armed in the bench test)
 ```
 
-All code here is plain C11 (no HAL, RTOS or dynamic memory) and passes its host tests: `sh "Control Algorithm/tests/run_tests.sh"`. Until this repository has its own board platform, the flashable ground-test image is built from the original firmware (branch `fin-tab-control`, preset `FinGroundTest`), which compiles these same files.
+Test flight configuration: **roll only** (stop the spin in coast); pitch/yaw is built, tested in simulation and on the bench, and switched off for flight.
+
+All code here is plain C11 (no HAL, RTOS or dynamic memory) and passes its host tests: `sh "Control Algorithm/tests/run_tests.sh"`. Until this repository has its own board platform, the flashable bench image is built from the original firmware (branch `fin-tab-control`, preset `FinGroundTest`), which compiles these same files.

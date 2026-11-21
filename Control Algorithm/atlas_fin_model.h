@@ -20,7 +20,7 @@
  * Major functions:
  * - AtlasFinModel_At(): fix airspeed and altitude for one control step (collapses every load
  *   into a polynomial in d; about 190 multiply-adds).
- * - AtlasFinModel_Load()/AtlasFinModel_Loads(): loads at a deflection.
+ * - AtlasFinModel_Load()/AtlasFinModel_Loads(): loads at a deflection; AtlasFinModel_LoadSlope().
  * - AtlasFinModel_DeflectionForRoll(): deflection giving a wanted roll moment (bisection).
  * Pure C: no HAL, RTOS or allocation.
  */
@@ -59,9 +59,10 @@ typedef struct
     float poly[ATLAS_FIN_LOAD_COUNT][ATLAS_FIN_MODEL_D_TERMS]; /**< Load = sum poly[k] d^k. */
 } AtlasFinModelPoint;
 
-/** Lowest airspeed and widest deflection sampled by the CFD. */
+/** Lowest airspeed and widest deflection sampled by the CFD; CG height the moments are about. */
 float AtlasFinModel_MinAirspeed(void);
 float AtlasFinModel_MaxDeflection(void);
+float AtlasFinModel_CfdCgY(void);
 
 /**
  * @brief Collapse the CFD polynomials at one airspeed and altitude.
@@ -75,6 +76,13 @@ void AtlasFinModel_At(AtlasFinModelPoint *p, float airspeed_m_s, float altitude_
  *        clamped to the sampled maximum. @return Load in N or N m.
  */
 float AtlasFinModel_Load(const AtlasFinModelPoint *p, AtlasFinLoad load, float deflection_deg);
+
+/**
+ * @brief Slope of one load with deflection (same symmetry rules), per degree; 0 beyond the
+ * sampled maximum. @param p Model point. @param load Which load. @param deflection_deg Signed
+ * deflection. @return dLoad/dd in N/deg or N m/deg.
+ */
+float AtlasFinModel_LoadSlope(const AtlasFinModelPoint *p, AtlasFinLoad load, float deflection_deg);
 
 /**
  * @brief All six loads at a deflection. @param p Model point. @param deflection_deg Signed
