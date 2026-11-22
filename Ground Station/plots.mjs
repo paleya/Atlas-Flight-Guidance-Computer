@@ -79,7 +79,13 @@ export function drawCharts(samples, end, series, historyCanvas, trackCanvas) {
   const records = samples.slice(0, end + 1), history = [], track = [];
   let lastMeasurement = -1, lastFix = -1, origin = null, lastGpsMs = null, lastMeasurementMs = null;
   let gap = false, historyGap = false;
+  let previousSegment;
   for (const entry of records) {
+    if (previousSegment !== undefined && previousSegment !== entry.gnssSegment) {
+      gap = true;
+      if (series !== 'relative' && series !== 'estimated') historyGap = true;
+    }
+    previousSegment = entry.gnssSegment;
     const s = entry.latest, obs = series === 'estimated' ? s.estimated_motion : series === 'relative' ? s.ms5611 : (s.estimate || s.gnss);
     if (obs && obs.seq !== lastMeasurement) {
       lastMeasurement = obs.seq;

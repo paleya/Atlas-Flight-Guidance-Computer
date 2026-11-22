@@ -169,6 +169,6 @@ For ENU, take east and north from their named fields and substitute `u` for `−
 | --- | --- | --- |
 | West in the horizontal plane | Signed `atan2` gives −π/2 rad. | Azimuth wraps to 270° in [0°,360°). |
 | Zero or near-zero magnitude | At `r ≤ 10⁻⁶` both angles use `INT32_MIN` (−2147483648) on the wire. The dashboard displays missing values. | At `r ≤ 10⁻⁹` both angle fields are empty. |
-| Nonzero vertical vector | Elevation is ±π/2. The implementation still calls `atan2(e,n)`. At zero horizontal components any returned azimuth has no physical direction. | Azimuth is empty when `s ≤ 10⁻⁹`. A vertical vector above the magnitude threshold has elevation ±90°. |
+| Nonzero vertical vector | Elevation is ±π/2. The wire azimuth may contain the result of `atan2(0,0)`. The dashboard leaves azimuth blank when both recorded horizontal components are zero, including when it derives angles from the Cartesian row. | Azimuth is empty when `s ≤ 10⁻⁹`. A vertical vector above the magnitude threshold has elevation ±90°. |
 
 [Firmware angle computation](<../State Estimation/kinematics.c>) · [Wire sentinel and component order](../Sensors/motion.c) · [Dashboard polar fallback](<../Ground Station/onboard.mjs>) · [Replay angles](<../State Estimation/reconstruct.py>)

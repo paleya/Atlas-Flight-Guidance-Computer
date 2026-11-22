@@ -1,6 +1,6 @@
 /* Exercise the real FatFs code on a removable, fault-injectable FAT12 volume. */
 #include "journal.h"
-#include "diskio.h"
+#include "memory_card.h"
 #include "record.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,57 +12,6 @@
             exit(1);                                                                               \
         }                                                                                          \
     } while (0)
-enum { SECTORS = 2048 };
-static unsigned char sectors[SECTORS][512];
-static bool inserted = true, fail_sync;
-DSTATUS disk_initialize(BYTE drv) {
-    return drv || !inserted ? STA_NOINIT : 0;
-}
-DSTATUS disk_status(BYTE drv) {
-    return disk_initialize(drv);
-}
-DRESULT disk_read(BYTE drv, BYTE *out, DWORD sector, UINT n) {
-    if (drv || !inserted || sector >= SECTORS || n > SECTORS - sector) {
-        return RES_ERROR;
-    }
-    memcpy(out, sectors[sector], n * 512);
-    return RES_OK;
-}
-DRESULT disk_write(BYTE drv, const BYTE *data, DWORD sector, UINT n) {
-    if (drv || !inserted || sector >= SECTORS || n > SECTORS - sector) {
-        return RES_ERROR;
-    }
-    memcpy(sectors[sector], data, n * 512);
-    return RES_OK;
-}
-DRESULT disk_ioctl(BYTE drv, BYTE cmd, void *arg) {
-    (void)arg;
-    return !drv && inserted && cmd == CTRL_SYNC && !fail_sync ? RES_OK : RES_ERROR;
-}
-static void format_test_card(void) {
-    unsigned char *b = sectors[0];
-    b[0] = 0xeb;
-    b[1] = 0x3c;
-    b[2] = 0x90;
-    memcpy(b + 3, "ATLASTST", 8);
-    b[11] = 0;
-    b[12] = 2;
-    b[13] = 1;
-    b[14] = 1;
-    b[16] = 1;
-    b[17] = 64;
-    b[19] = 0;
-    b[20] = 8;
-    b[21] = 0xf8;
-    b[22] = 6;
-    b[38] = 0x29;
-    memcpy(b + 54, "FAT12   ", 8);
-    b[510] = 0x55;
-    b[511] = 0xaa;
-    sectors[1][0] = 0xf8;
-    sectors[1][1] = 0xff;
-    sectors[1][2] = 0xff;
-}
 static void contains(const char *path, const char *expected) {
     FIL f;
     char buf[400];
@@ -123,7 +72,7 @@ static void size_rollover(void) {
 }
 void test_lifecycle(void);
 int main(int argc, char **argv) {
-    format_test_card();
+    test_card_format();
     if (argc == 2 && !strcmp(argv[1], "lifecycle")) {
         test_lifecycle();
         return 0;
@@ -138,15 +87,15 @@ int main(int argc, char **argv) {
     contains("0:A0000000.CSV", "schema=1 role=0");
     CHECK(journal_append(&second, "2,80,,calibration,device,device_id=2 result=0"));
     CHECK(!journal_close(&second) && second.opened);
-    fail_sync = true;
+    test_card_fail_sync = true;
     CHECK(journal_sync(&second) == JOURNAL_WRITE_ERROR);
     CHECK(second.used > 0 && second.batch_rows == 1);
     CHECK(second.synced_sequence == 0 && second.synced_rows == 0 && second.synced_bytes == strlen(CSV_HEADER));
     journal_detach(&second);
-    inserted = false;
+    test_card_inserted = false;
     CHECK(journal_open(&second, false) == JOURNAL_IO_ERROR);
-    inserted = true;
-    fail_sync = false;
+    test_card_inserted = true;
+    test_card_fail_sync = false;
     CHECK(journal_open(&second, false) == JOURNAL_READY);
     CHECK(journal_sync(&second) == JOURNAL_FLUSHED);
     CHECK(!second.used && !second.batch_rows && second.synced_sequence == 2 && second.synced_rows == 1);

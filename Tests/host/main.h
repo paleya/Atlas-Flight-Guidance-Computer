@@ -5,6 +5,12 @@
 typedef struct { unsigned unused; } I2C_HandleTypeDef, SPI_HandleTypeDef, UART_HandleTypeDef,
                                     ADC_HandleTypeDef, IWDG_HandleTypeDef;
 typedef struct { uint32_t ARR, CNT, EGR; } TestTimer;
+typedef struct { unsigned unused; } GPIO_TypeDef;
+extern GPIO_TypeDef test_sensor_port;
+#define CS_ADXL375_GPIO_Port (&test_sensor_port)
+#define CS_MMC5983_GPIO_Port (&test_sensor_port)
+#define CS_LSM6DSV16B_GPIO_Port (&test_sensor_port)
+enum { CS_ADXL375_Pin=1, CS_MMC5983_Pin=2, CS_LSM6DSV16B_Pin=4 };
 typedef struct { TestTimer *Instance; unsigned Channel; } TIM_HandleTypeDef;
 typedef struct { uint32_t OCMode, Pulse, OCPolarity; } TIM_OC_InitTypeDef;
 enum { HAL_OK, TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_OCMODE_PWM1, TIM_OCMODE_PWM2,

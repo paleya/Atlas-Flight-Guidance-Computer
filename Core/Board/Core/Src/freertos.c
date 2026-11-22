@@ -27,7 +27,6 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "runtime.h"
-#include "usb_device.h"
 
 /* USER CODE END Includes */
 
@@ -179,7 +178,6 @@ void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN StartDefaultTask */
   (void)argument;
-  MX_USB_DEVICE_Init();
   app_supervisor();
   /* USER CODE END StartDefaultTask */
 }

@@ -27,6 +27,8 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN Includes */
+#include "main.h"
+#include <stdbool.h>
 
 /* USER CODE END Includes */
 
@@ -48,6 +50,34 @@ USBD_HandleTypeDef hUsbDeviceFS;
  */
 /* USER CODE BEGIN 0 */
 
+static bool usb_host_powered(void)
+{
+  return HAL_GPIO_ReadPin(USB_BUS_GPIO_Port, USB_BUS_Pin) == GPIO_PIN_SET;
+}
+
+void USB_Device_PollVBUS(void)
+{
+  static bool attached;
+  bool powered = usb_host_powered();
+  if (powered == attached) return;
+
+  if (powered) {
+    MX_USB_DEVICE_Init();
+    /* VBUS may disappear while the PHY and descriptors are initialized. */
+    if (usb_host_powered()) {
+      if (USBD_Start(&hUsbDeviceFS) != USBD_OK) Error_Handler();
+      attached = true;
+      return;
+    }
+  }
+
+  HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
+  if (USBD_DeInit(&hUsbDeviceFS) != USBD_OK) Error_Handler();
+  /* The non-composite ST stack leaves class counters and endpoint bookkeeping set. */
+  hUsbDeviceFS = (USBD_HandleTypeDef){0};
+  attached = false;
+}
+
 /* USER CODE END 0 */
 
 /*
@@ -58,16 +88,15 @@ USBD_HandleTypeDef hUsbDeviceFS;
 /* USER CODE END 1 */
 
 /**
-  * Init USB device Library, add supported class and start the library
+  * Initialize the USB device library and class with the data pull-up disconnected.
   * @retval None
   */
 void MX_USB_DEVICE_Init(void)
 {
   /* USER CODE BEGIN USB_DEVICE_Init_PreTreatment */
-
   /* USER CODE END USB_DEVICE_Init_PreTreatment */
 
-  /* Init Device Library, add supported class and start the library. */
+  /* Prepare the device and CDC class. The transport owner attaches after checking PA9. */
   if (USBD_Init(&hUsbDeviceFS, &FS_Desc, DEVICE_FS) != USBD_OK)
   {
     Error_Handler();
@@ -80,13 +109,8 @@ void MX_USB_DEVICE_Init(void)
   {
     Error_Handler();
   }
-  if (USBD_Start(&hUsbDeviceFS) != USBD_OK)
-  {
-    Error_Handler();
-  }
 
   /* USER CODE BEGIN USB_DEVICE_Init_PostTreatment */
-  HAL_PWREx_EnableUSBVoltageDetector();
 
   /* USER CODE END USB_DEVICE_Init_PostTreatment */
 }

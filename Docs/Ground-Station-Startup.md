@@ -103,7 +103,7 @@ Use logic-level UART, not an RS-232 voltage interface. J9 draws from 5V_SYS; eva
 1. Insert optional FAT32 ground storage with power off. Power the ground board and its modem, then the flight board and its modem. Both should run their correctly labeled images.
 2. Run `Ground Station/Start.cmd`. It starts a localhost-only server and opens `http://127.0.0.1:8765/`. Leave its terminal running. If the default browser lacks Web Serial, paste the URL into desktop Chrome or Edge. No internet connection or cloud service is required for the dashboard.
 3. Click **Connect USB**, grant serial access and select **Atlas Ground Station**. Only one dashboard/terminal can own the port. The ground bridge should publish its local bridge status even before valid vehicle packets arrive.
-4. Confirm fresh vehicle rows and flight state **Calibration**. Ground counters report received frames, framing/CRC errors, USB drops, mirror drops and SD status. `G` files mirror received vehicle rows; the flight `A` file remains the full-rate record.
+4. Confirm fresh vehicle rows and flight state **Calibration**. Ground counters report received frames, framing/CRC errors, USB drops, mirror drops and SD status. `G` files mirror received vehicle rows. The recorder’s `A` files contain raw acquisitions at each channel’s recording cadence.
 5. Choose **Check radio round trip** and require the vehicle acknowledgement. Receive-only telemetry is insufficient. Choose **Sync laptop UTC** after checking the laptop clock; accepted objective time is volatile and must be set after a flight-board reset.
 
 RSSI/noise can remain unavailable in transparent mode. The firmware accepts injected MAVLink RADIO_STATUS if present, but the basic Atlas protocol does not produce the heartbeat some modem modes require for injection. Do not interpret an unknown RSSI as zero signal or as a failed pair; use fresh data and the round-trip test.
@@ -173,7 +173,7 @@ The plots label GNSS altitude as MSL and ESKF/barometric altitude as AGL. Positi
 
 On landing, monitor the latest valid position's timestamp/age rather than assuming repeated coordinates are fresh. Require flight SD **finalized=1** before removing its power. After retrieval, choose **Mark recovered**, require acknowledgement and verify the camera-stop result. Stopped location transmission is expected afterward; the ground bridge can remain connected.
 
-Power down before removing cards. Preserve flight `A*.CSV`, ground `G*.CSV`, image manifest and camera files. Ground mirror files retain vehicle timestamps and sequence numbers, but contain only received telemetry. They do not replace the full-rate flight SD record. Ground logging has no operator flush/stop control; cutting ground power may lose its unsynced tail.
+Power down before removing cards. Preserve flight `A*.CSV`, ground `G*.CSV`, image manifest and camera files. Ground mirror files retain vehicle timestamps and sequence numbers for received telemetry. Use the recorder’s card to measure retained sensor rates. Ground logging has no operator flush/stop control. Cutting ground power may lose its unsynced tail.
 
 Use **Open CSV** for offline review; `Tests/synthetic-bench.csv` is an explicitly synthetic practice dataset. Replayed data are not evidence of the currently attached vehicle's status. Close the server terminal when finished; reconnect live USB deliberately for a new session.
 
@@ -195,7 +195,7 @@ Use **Open CSV** for offline review; `Tests/synthetic-bench.csv` is an explicitl
 | Command timeout | Delivery is unknown. Read back state/configuration and inspect the link before deciding whether another command is appropriate. |
 | Unknown RSSI | Normal if the modem does not inject RADIO_STATUS; use timestamps, counters and round trip. |
 | Unknown continuity | Feed absent, blanked during firing, stale ADC data or voltage between qualified open/closed windows; inspect measured feed/drains. |
-| Mirror missing / drops grow | Check FAT32 card, detection and confirmed writes. Compare radio load and link error/drop counters; full-rate data live on flight SD. |
+| Mirror missing / drops grow | Check FAT32 card, detection and confirmed writes. Compare radio load and link error/drop counters with the original recorder SD files. |
 
 Preserve the original command result, current state and timestamp when diagnosing a problem. If a serial link reconnects after a vehicle restart, previous RAM settings, arming and time acceptance no longer apply. Recheck the new boot's state/readbacks instead of relying on the old UI values.
 

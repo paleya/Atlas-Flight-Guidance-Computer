@@ -164,7 +164,7 @@ function reading(row, time) {
           return k.slice(0, -3) + ' ' + (v < 0 ? 'unavailable' : (v / 1000).toFixed(2) + ' V');
         return k + '=' + v;
       })
-      .join('  ');
+      .join('  ') + (row.kind === 'angular' && row.coarseTiming ? ' · derivative uses publication ms' : '');
 }
 const vectorTypes = [
   ['position', 'm', 'Position (m)'],
@@ -199,7 +199,7 @@ function renderReceiver(record, time) {
   $('receiver').hidden = !rx;
   if (!rx)
     return;
-  $('gnss-age').textContent = '· sample age ' + age(time - record.ms);
+  $('gnss-age').textContent = '· observation age ' + age(time - record.ms);
   const valid = Boolean(position(record));
   $('gnss-accuracy').textContent = valid ?
       rx.horizontalAccuracyM.toFixed(2) + ' m / ' + rx.verticalAccuracyM.toFixed(2) + ' m' : '—';
@@ -355,6 +355,9 @@ function render(force = false) {
           ' USB drops · ' + bridge[3] + ' mirror drops · SD ' + (bridge[4] ? 'open' : 'offline') +
           (bridge[5] >= 0 ? ' · RSSI ' + bridge[5] : '') :
       session.bad + ' rejected ' + (session.bad === 1 ? 'record' : 'records');
+  if (session.summaryMismatches)
+    $('quality').textContent += ' · ' + session.summaryMismatches +
+        (session.summaryMismatches === 1 ? ' GNSS summary discrepancy' : ' GNSS summary discrepancies');
   $('records').textContent = session.records.toLocaleString() + ' records';
   $('connect').textContent = port ? 'Disconnect' : 'Connect USB';
   $('timeline').hidden = mode !== 'replay';

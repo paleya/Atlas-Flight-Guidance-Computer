@@ -105,6 +105,8 @@ void Error_Handler(void);
 #define GNSS_PPS_GPIO_Port GPIOA
 #define SD_DET_Pin GPIO_PIN_3
 #define SD_DET_GPIO_Port GPIOD
+#define USB_BUS_Pin GPIO_PIN_9
+#define USB_BUS_GPIO_Port GPIOA
 #define CS_LSM6DSV16B_Pin GPIO_PIN_10
 #define CS_LSM6DSV16B_GPIO_Port GPIOG
 #define CS_MMC5983_Pin GPIO_PIN_11

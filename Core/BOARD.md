@@ -5,7 +5,7 @@ The board reference is the locally supplied `Atlas-Flight-Guidance-Computer/Atla
 | Device | Bus and pins | Recorder behavior |
 | --- | --- | --- |
 | LSM6DSV16BTR | SPI3, CS PG10, INT1 PG2 | 960 Hz accel and gyro, ±16 g and ±2000 °/s, chip temperature. INT1 timestamps wake the high-priority motion/estimation task. |
-| ADXL375BCCZ | SPI2, CS PG12 | ±200 g, 1.6 kHz ODR, read each IMU cycle, XYZ native counts |
+| ADXL375BCCZ | SPI2, CS PG12 | ±200 g, 1,600 Hz device output. The recorder reads the latest ready XYZ once per observed 960 Hz IMU cycle in FIFO bypass mode and counts reads with an overrun flag. |
 | MMC5983MA | SPI2, CS PG11 | Automatic set/reset, 18-bit XYZ counts, 5 ms conversion service, periodic temperature conversion |
 | BNO085 | I²C1 PB8/PB9, 7-bit 0x4A, reset PB13, H_INTN PG0 | Raw accelerometer, gyro, magnetometer, rotation quaternion, and report quality |
 | MS561101BA03-50 | I²C1, 7-bit 0x77 | Factory PROM with CRC4, D1/D2, compensated pressure and temperature; alternating 10 ms conversions target 50 Hz |
@@ -14,7 +14,7 @@ The board reference is the locally supplied `Atlas-Flight-Guidance-Computer/Atla
 | Four KST servos | PCB PWM3/J21=PE9, PWM4/J6=PE11, PWM5/J15=PE13, PWM6/J16=PE14 | TIM1 CH1–4, 3003 us common frame, neutral 1520 us. Current configuration inhibits autonomous output pending measured servo directions. Flight and HIL share the approved mirrored CFD model. |
 | RFD900x | USART3 PD8/PB11, 57600 8N1 | Transparent serial. Pair and match modem settings separately. |
 | SD card | SDMMC1 PC8–PC12, PD2, active-low detect PD3 | 4-bit transfers, polling SD block driver, a single FatFs owner |
-| Laptop | USB FS PA11/PA12 | CDC on both roles. A direct USB recorder connection also supports calibration. |
+| Laptop | USB FS PA11/PA12, VBUS divider on PA9 | Both self-powered roles sample PA9 as a GPIO input with no internal pull. The serial task checks host power before attaching CDC and tears down the device when power disappears. |
 | Buzzer | TIM15 CH1/CH2, PE5/PE6 | 150 ms pulse every 3 seconds in Calibration and Landed, every 750 ms On-Pad. Calibration also supports a bounded manual tone. |
 | RunCam Split 4 V2 | UART4, PD0 RX_EXT and PD1 TX_EXT, AF8, 115200 8N1 | Recorder-only device discovery and recording commands on the external UART. |
 | Pyro 1–5 | Active-high gates PD9–PD13 | TIM4 update DMA to GPIOD BSRR, DMA1 Stream1, two hardware edges separated by 200 ms. Configurable population/trigger, default unused. |

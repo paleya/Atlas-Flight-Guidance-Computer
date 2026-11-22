@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 
 import {bodySensorReadings} from '../Ground Station/body-axes.mjs';
+import {onboardMotion} from '../Ground Station/onboard.mjs';
+import {drawCharts} from '../Ground Station/plots.mjs';
 import {AscentReview, reviewedPhase} from '../Ground Station/ascent-review.mjs';
 import {crc, frame, header, parseRow, position, Session, unframe} from '../Ground Station/protocol.mjs';
 
@@ -135,3 +137,124 @@ assert.equal(reviewTrack(speeds, {bad: 4}), null);
 assert.equal(reviewTrack([1,1,1,1,90,1,1,1,1]), null);
 assert.equal(reviewTrack([1,3,9,12,12,5,2,1,12,12,5,3,1]), null);
 console.log('Completed-flight labels, ambiguous ascent, apogee event ordering and landing fix age passed.');
+
+function receiverRow(seq, ms, tow, {valid = true, day = 20, summary = ''} = {}) {
+  const p = Buffer.from(lastGood.v.pvt_hex, 'hex');
+  p.writeUInt32LE(tow, 0);
+  p[7] = day; // November 2026 in the fixture
+  p[21] = valid ? 1 : 0;
+  return parseRow(seq + ',' + ms + ',,calibration,gnss,' + summary + 'pvt_hex=' + p.toString('hex'));
+}
+const reordered = new Session();
+const original = receiverRow(10, 1000, 1000);
+const sd = parseRow('11,1250,,calibration,sd,file_rows=3');
+const invalid = receiverRow(20, 3000, 3000, {valid: false});
+for (const row of [original, sd, invalid, original]) reordered.add(row);
+assert.equal(reordered.generation, 0);
+assert.equal(reordered.records, 3);
+assert.equal(reordered.latest.gnss, invalid);
+assert.equal(reordered.lastFix, original);
+assert.equal(reordered.latest.sd, sd);
+const boot = parseRow('1,5,,calibration,boot,schema=1 role=0');
+reordered.add(boot); // First sighting of a retained boot is ambiguous.
+reordered.add(original);
+assert.equal(reordered.generation, 0);
+reordered.add(parseRow('2,9,,calibration,sd,file_rows=0'));
+assert.equal(reordered.generation, 1);
+assert.equal(reordered.records, 2);
+assert.equal(reordered.latest.boot, boot);
+assert.equal(reordered.lastFix, null);
+const equalBoot = new Session();
+equalBoot.add(boot);
+const earlySD = parseRow('2,9,,calibration,sd,file_rows=0');
+equalBoot.add(earlySD);
+equalBoot.add(sd);
+equalBoot.add(invalid);
+equalBoot.add(boot);
+equalBoot.add(original);
+equalBoot.add(earlySD);
+assert.equal(equalBoot.generation, 0);
+equalBoot.add(parseRow('2,15,,calibration,sd,file_rows=0'));
+assert.equal(equalBoot.generation, 1);
+assert.equal(equalBoot.latest.sd.ms, 15);
+
+const frozen = new Session();
+for (let i = 0; i <= 6; i++) frozen.add(receiverRow(i + 1, 1000*i, 432019000));
+assert.equal(frozen.records, 7);
+assert.equal(frozen.last.ms - frozen.latest.gnss.ms, 6000);
+assert.equal(frozen.lastFix.ms, 0);
+frozen.add(receiverRow(8, 7000, 432020000, {valid: false}));
+frozen.add(receiverRow(9, 8000, 432019000));
+assert.equal(position(frozen.latest.gnss), null);
+assert.equal(frozen.lastFix.ms, 0);
+const repaired = receiverRow(10, 9000, 604799000, {summary: 'lat_e7=1 ok=0 sv=3 '});
+frozen.add(repaired);
+assert.deepEqual(position(repaired), position(original));
+assert.equal(repaired.v.sv, original.v.sv);
+assert.equal(frozen.summaryMismatches, 1);
+frozen.add(receiverRow(11, 10000, 0));
+assert.equal(frozen.lastFix.ms, 10000);
+frozen.add(receiverRow(12, 604810000, 0, {day: 27}));
+assert.equal(frozen.lastFix.ms, 604810000);
+const wire = parseRow('13,604810001,,landed,location,fix=3 ok=1 sv=8 lat_e7=10000000 lon_e7=0');
+frozen.add(wire);
+assert.equal(position(frozen.latest.gnss).lat, 1);
+
+const capturedGyro = new Session();
+function gyro(seq, ms, sample, count) {
+  return parseRow([seq, ms, '', 'calibration', 'lsm6',
+    'gx_raw=' + count + ' gy_raw=0 gz_raw=0 sample_us32=' + sample].join(','));
+}
+assert.equal(gyro(1, 0, -2147483648, 0).v.sample_us32, 0x80000000);
+assert.equal(gyro(1, 0, -2147483649, 0), null);
+assert.equal(gyro(1, 0, 4294967296, 0), null);
+capturedGyro.add(gyro(0xffffffff, 100, -1, 0));
+capturedGyro.add(gyro(0, 102, 1041, 1));
+assert.equal(capturedGyro.last.seq, 0);
+assert.ok(Math.abs(capturedGyro.latest.angular.v.x_deg_s2 - 67.2) < 0.05);
+capturedGyro.add(gyro(1, 103, 2082, 2));
+assert.ok(Math.abs(capturedGyro.latest.angular.v.x_deg_s2 - 67.2) < 0.05);
+capturedGyro.add(gyro(2, 104, 2082, 3));
+assert.equal(capturedGyro.latest.angular.v.x_deg_s2, undefined);
+assert.equal(capturedGyro.latest.angular.coarseTiming, false);
+assert.equal(rates.latest.angular.coarseTiming, true);
+
+const vertical = {estimated_motion: {ms: 0, v: {valid: 1, sample_us32: 10,
+  pn_mm: 0, pe_mm: 0, pd_mm: -1000, vn_mm_s: 0, ve_mm_s: 0, vd_mm_s: 0,
+  an_mm_s2: 0, ae_mm_s2: 0, ad_mm_s2: 1000}}};
+assert.deepEqual(onboardMotion(vertical, 0).vectors[0].polar, [1, null, Math.PI/2]);
+assert.deepEqual(onboardMotion(vertical, 0).vectors[1].polar, [0, null, null]);
+vertical.estimated_polar = {ms: 0, v: {valid: 1, sample_us32: 10, p_mm: 1000, p_az_urad: 0, p_el_urad: 1570796}};
+assert.deepEqual(onboardMotion(vertical, 0).vectors[0].polar, [1, null, 1.570796]);
+
+function traceCanvas() {
+  const path = [];
+  const ctx = {scale() {}, fillRect() {}, fillText() {}, beginPath() {}, stroke() {}, arc() {}, fill() {},
+    moveTo() { if (this.strokeStyle === '#137564') path.push('move'); },
+    lineTo() { if (this.strokeStyle === '#137564') path.push('line'); }};
+  return {path, clientWidth: 400, clientHeight: 240, getContext: () => ctx};
+}
+globalThis.window = {devicePixelRatio: 1};
+const compacted = new Session();
+compacted.add(receiverRow(1, 0, 0));
+compacted.add(receiverRow(2, 100, 100, {valid: false}));
+compacted.add(receiverRow(3, 200, 200)); // Both transitions occur between plotted snapshots.
+for (let i = 1; i < 8500; i++)
+  compacted.add(parseRow((i + 3) + ',' + (500*i) + ',,calibration,sd,file_rows=' + i));
+compacted.close();
+assert.ok(compacted.interval >= 2000);
+assert.equal(compacted.samples.at(-1).gnssSegment, 1);
+const historyCanvas = traceCanvas(), trackCanvas = traceCanvas();
+drawCharts(compacted.samples, compacted.samples.length - 1, 'msl', historyCanvas, trackCanvas);
+assert.deepEqual(historyCanvas.path, ['move', 'move']);
+assert.deepEqual(trackCanvas.path, ['move', 'move']);
+const estimated = new Session();
+const estimatesHeader = [...columns, 'gnss_segment', 'gnss_summary_mismatch'];
+estimated.add(parseEstimate('1,0,,on-pad,45,-120,100,2,100,1,0,0', estimatesHeader));
+estimated.add(parseEstimate('3,500,,on-pad,45,-120,101,2,100,1,1,1', estimatesHeader));
+const replayHistory = traceCanvas(), replayTrack = traceCanvas();
+drawCharts(estimated.samples, 1, 'filtered', replayHistory, replayTrack);
+assert.deepEqual(replayTrack.path, ['move', 'move']);
+assert.deepEqual(replayHistory.path, ['move', 'move']);
+assert.equal(estimated.summaryMismatches, 1);
+console.log('Delayed rows, reboot evidence, frozen GPS epochs, authoritative payloads, timer wrap, vertical angles and chart gaps passed.');

@@ -19,7 +19,7 @@ bool mmc_start(void) {
     samples = 0;
     return spi_write(chip, 0x0a, 1) && trigger(false);
 }
-bool mmc_poll(void) {
+bool mmc_poll(SensorReadMode mode) {
     uint8_t data[7], status;
     if (!spi_read(chip, 0x88, &status, 1)) {
         return false;
@@ -43,7 +43,8 @@ bool mmc_poll(void) {
         }
         samples++;
     }
-    if (!temperature) estimator_magnetic(&r,__HAL_TIM_GET_COUNTER(&htim2));
+    if (!temperature && mode == SENSOR_NORMAL_READ) estimator_magnetic(&r,__HAL_TIM_GET_COUNTER(&htim2));
+    r.value[temperature ? 1 : 3] = mode == SENSOR_ARCHIVE_ONLY;
     publish(&r);
     return trigger(!temperature && samples % 50 == 0);
 }

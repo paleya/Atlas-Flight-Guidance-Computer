@@ -112,7 +112,29 @@ if(NOT CMAKE_CROSSCOMPILING)
         target_compile_options(motion_service_tests PRIVATE -Wall -Wextra -Werror -Wdouble-promotion)
     endif()
     add_test(NAME motion_task_recovery COMMAND motion_service_tests)
-    add_executable(storage_tests Tests/test_storage.c Tests/test_lifecycle.c
+    add_test(NAME recorder_primary_read_failure COMMAND motion_service_tests archive-read-error)
+    add_test(NAME recorder_primary_interrupt_timeout COMMAND motion_service_tests archive-timeout)
+    add_executable(recorder_capture_tests Tests/test_recorder_capture.c Tests/memory_card.c Core/record.c
+        Sensors/adxl375.c Sensors/mmc5983ma.c Sensors/lsm6dsv16b.c Sensors/stationary.c
+        Logging/journal.c Logging/FatFs/ff.c)
+    target_include_directories(recorder_capture_tests PRIVATE Tests/host Core Helpers Sensors
+        "State Estimation" "Flight State Control" Logging Logging/FatFs)
+    if(NOT MSVC)
+        target_link_libraries(recorder_capture_tests PRIVATE m)
+    endif()
+    add_test(NAME recorder_capture_archive COMMAND recorder_capture_tests)
+    # The vendor CMSIS headers used by this host test support GCC and Clang.
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+        add_executable(usb_vbus_tests Tests/test_usb_vbus.c Core/Board/USB_DEVICE/App/usb_device.c)
+        target_compile_definitions(usb_vbus_tests PRIVATE STM32H743xx USE_HAL_DRIVER)
+        target_include_directories(usb_vbus_tests SYSTEM PRIVATE Core/Board/Core/Inc
+            Core/Board/USB_DEVICE/App Core/Board/USB_DEVICE/Target Core/Board/Drivers/CMSIS/Include
+            Core/Board/Drivers/CMSIS/Device/ST/STM32H7xx/Include Core/Board/Drivers/STM32H7xx_HAL_Driver/Inc
+            Core/Board/Middlewares/ST/STM32_USB_Device_Library/Core/Inc
+            Core/Board/Middlewares/ST/STM32_USB_Device_Library/Class/CDC/Inc)
+        add_test(NAME usb_host_power COMMAND usb_vbus_tests)
+    endif()
+    add_executable(storage_tests Tests/test_storage.c Tests/test_lifecycle.c Tests/memory_card.c
         Core/runtime.c Core/record.c "Flight State Control/phase.c" Sensors/stationary.c
         Sensors/diagnostics.c Interface/buzzer.c Logging/storage.c Logging/journal.c Logging/FatFs/ff.c)
     target_include_directories(storage_tests PRIVATE Tests/host Core Helpers Sensors LoRa

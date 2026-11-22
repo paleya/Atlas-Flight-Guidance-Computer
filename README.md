@@ -15,7 +15,9 @@ The **Hardware-in-the-loop roll test** panel runs a Calibration-only bench sessi
 
 For physical installation and operation, use the [flight startup guide](Docs/Flight-Computer-Startup.md) and [ground station startup guide](Docs/Ground-Station-Startup.md). Printable copies are in `output/pdf/`. They cover USB DFU and custom-header SWD programming, radio pairing, calibration, controls and first-boot checks.
 
-`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, dashboard and guides for a laptop without compilers. Extract it and read `START-HERE.txt`. To refresh it after a build, render the guides with `Tools/render_startup_guides.py` (ReportLab required), then run `python Tools/package_startup_kit.py`.
+`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, dashboard and guides for a laptop without compilers. The kit predates the November 22 recorder and ground-system corrections. The corrected dashboard and postflight exporter are available directly in this checkout. [Audit and verification](Docs/Recorder-and-Ground-Review.md)
+
+Extract the kit and read `START-HERE.txt`. To refresh it after a build, render the guides with `Tools/render_startup_guides.py` (ReportLab required), then run `python Tools/package_startup_kit.py`.
 
 The checkout includes the generated STM32 support, FreeRTOS, FatFs, and SH-2 sources. The Windows build uses CMake 3.22 or newer, MinGW Makefiles, a native C compiler for tests, and Arm GNU Tools for STM32. The build script also finds ST's per-user Arm toolchain installation. Python 3 runs the dashboard launcher and reconstruction tool. Node 20 or newer runs the dashboard tests.
 
@@ -65,7 +67,7 @@ To follow one sensor reading, start in its driver under `Sensors`. The driver ca
 
 Atlas body coordinates use **+X from the reference fin root to tip, +Y from tail to nose, and +Z normal to the fin in the direction +X × +Y**. In the ground station, expand **Body-frame sensor readings** to inspect measurements in those axes for the illustrated sensor layout. The sensor table labels native chip and SH-2 readings. The position and velocity plots use geographic directions. [Coordinate frames and sensor mounting](Core/BOARD.md#body-axes)
 
-Each boot opens a new 8.3 filename. Recorder names start with `A` and ground mirror names start with `G`. UTC stays empty until the operator accepts the laptop clock using **Sync laptop UTC**. Every row has a recorder sequence number, uptime, phase, record type, and named measurements. Use the recorder card for full-rate data and complete GNSS payloads. [Record and radio formats](Logging/FORMAT.md)
+Each boot opens a new 8.3 filename. Recorder names start with `A` and ground mirror names start with `G`. UTC stays empty until the operator accepts the laptop clock using **Sync laptop UTC**. Every row has a recorder sequence number, uptime, phase, record type, and named measurements. The recorder card contains the acquired sensor rows and complete GNSS payloads. The ADXL375 converts at 1,600 Hz and the recorder reads the latest XYZ once per observed 960 Hz IMU cycle. Its rows report successful reads and observed overwrites. [Record and radio formats](Logging/FORMAT.md)
 
 **SD recording** in the sensor table shows the file name, byte count, confirmed row count, and last synced sequence. Write times are measured on the card in use. If the radio goes quiet or GNSS loses its fix, the dashboard keeps the most recent valid coordinates with their timestamp and age. Fresh onboard estimates supply AGL altitude and speed; the labeled fallback uses GNSS MSL altitude and speed. **Onboard state estimate** displays Cartesian and polar vectors in SI units, with angles in radians.
 
@@ -91,7 +93,7 @@ Atlas starts in **Calibration**. Connect the laptop to the ground bridge and use
 
 | Stage | What the operator sees |
 | --- | --- |
-| Calibration | Full-rate recorder logging, decimated sensor telemetry, a slow heartbeat and camera controls. A toggle-only camera needs its observed video mode entered while it is accessible. |
+| Calibration | Recorder logging at each channel’s acquisition cadence, decimated sensor telemetry, a slow heartbeat and camera controls. A toggle-only camera needs its observed video mode entered while it is accessible. |
 | On-Pad | A fast heartbeat, a camera start request, GNSS and barometric telemetry. An explicit pressure reference is retained. Otherwise Atlas takes the median of the latest three pressure readings as the pad reference. |
 | Boost | Live Boost state requires qualified axial acceleration, estimated ascent, GNSS rise and barometric rise. Servos remain neutral. |
 | Coast | Sustained low axial force and decreasing estimated ascent speed confirm coast. Active roll control is eligible only here, with speed ≥20 m/s and upward speed >5 m/s. |

@@ -1,7 +1,8 @@
 """Reconstruct a recorded session in ENU, with optional pad-relative NED estimates."""
 import argparse
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import csv
+from datetime import date
 import math
 import shutil
 import struct
@@ -21,7 +22,7 @@ OUTPUT = ["sequence", "uptime_ms", "utc_ms", "phase", "lat_deg", "lon_deg",
           "ellipsoid_m", "msl_m", "h_accuracy_m", "v_accuracy_m", "speed_accuracy_m_s",
           *VECTOR_COLUMNS, *ANGLE_COLUMNS, "filtered_msl_m", "filtered_up_m_s", "height_sigma_m",
           "gnss_tow_ms", "fix_type", "satellites", "ground_speed_m_s", "course_deg",
-          "course_accuracy_deg", "pdop"]
+          "course_accuracy_deg", "pdop", "gnss_summary_mismatch", "gnss_segment"]
 
 def basis(latitude, longitude):
     phi, lam = map(math.radians, (latitude, longitude))
@@ -39,19 +40,36 @@ def dot(a, b):
 def fields(text):
     return dict(item.split("=", 1) for item in text.split())
 
-def decode_pvt(raw):
+def decode_pvt(raw, reported=None, diagnostics=None):
     if len(raw) != 92:
         raise ValueError("NAV-PVT length")
-    if raw[20] not in (3, 4) or not raw[21] & 1 or raw[78] & 1:
-        return None
     lon, lat, height, msl, hacc, vacc, vn, ve, vd = struct.unpack_from("<iiiiIIiii", raw, 24)
-    if abs(lat) > 900000000 or abs(lon) > 1800000000:
-        raise ValueError("coordinate range")
     tow, = struct.unpack_from("<I", raw)
+    valid_coords = abs(lat) <= 900000000 and abs(lon) <= 1800000000
+    fix_ok = raw[20] in (3, 4) and bool(raw[21] & 1) and not raw[78] & 1
+    summary = dict(fix=raw[20], ok=int(fix_ok and valid_coords and tow < WEEK_MS), sv=raw[23],
+                   lat_e7=lat, lon_e7=lon, msl_mm=msl, vn_mm_s=vn, ve_mm_s=ve, vd_mm_s=vd)
+    try:
+        mismatch = any(int(reported[k]) != value for k, value in summary.items() if reported and k in reported)
+    except ValueError:
+        mismatch = True
+    if mismatch and diagnostics is not None:
+        diagnostics["summary_mismatches"] += 1
+    if not fix_ok:
+        return None
+    if not valid_coords:
+        raise ValueError("coordinate range")
     if tow >= WEEK_MS:
         raise ValueError("GNSS time of week outside its range")
+    epoch_day = None
+    if raw[11] & 1:
+        year, month, day = struct.unpack_from("<HBB", raw, 4)
+        try:
+            epoch_day = date(year, month, day).toordinal()
+        except ValueError:
+            pass
     ground_speed, course, speed_acc, course_acc, pdop = struct.unpack_from("<iiIIH", raw, 60)
-    return dict(tow=tow, lat=lat/1e7, lon=lon/1e7,
+    return dict(tow=tow, epoch_day=epoch_day, summary_mismatch=int(mismatch), lat=lat/1e7, lon=lon/1e7,
                 ellipsoid=height/1000, msl=msl/1000, hacc=hacc/1000, vacc=vacc/1000,
                 speed_acc=speed_acc/1000, ground_speed=ground_speed/1000,
                 course=course/1e5, course_acc=course_acc/1e5, pdop=pdop/100,
@@ -95,10 +113,12 @@ class VerticalFilter:
         self.hv -= ph*pv/innovation
         self.vv -= pv*pv/innovation
 
-def reconstruct(rows, pad=None):
+def reconstruct(rows, pad=None, diagnostics=None):
     origin = axes = prior = vertical = baro_reference = None
     last_pressure = last_baro_used = None
     last_fix_ms = None
+    last_tow = last_epoch_day = None
+    gnss_segment = 0
     for row in rows:
         try:
             ms = int(row["uptime_ms"])
@@ -112,14 +132,24 @@ def reconstruct(rows, pad=None):
                 continue
             if row["record"] != "gnss":
                 continue
-            pvt = decode_pvt(bytes.fromhex(fields(row["measurements"])["pvt_hex"]))
+            reported = fields(row["measurements"])
+            pvt = decode_pvt(bytes.fromhex(reported["pvt_hex"]), reported, diagnostics)
         except (KeyError, TypeError, ValueError):
-            if row.get("record") == "gnss":
-                prior = None
-            continue
+            if row.get("record") != "gnss":
+                continue
+            pvt = None
         if pvt is None:
+            if prior is not None:
+                gnss_segment += 1
             prior = None
             continue
+        day = pvt["epoch_day"]
+        new_week = day is not None and last_epoch_day is not None and day - last_epoch_day >= 7
+        if pvt["tow"] == last_tow and not new_week:
+            if last_epoch_day is None:
+                last_epoch_day = day
+            continue
+        last_tow, last_epoch_day = pvt["tow"], day
         pos = ecef(pvt["lat"], pvt["lon"], pvt["ellipsoid"])
         local = basis(pvt["lat"], pvt["lon"])
         if origin is None:
@@ -128,8 +158,6 @@ def reconstruct(rows, pad=None):
         earth_velocity = [dot(pvt["enu"], xyz) for xyz in zip(*local)]
         velocity = [dot(unit, earth_velocity) for unit in axes]
         dt = ((pvt["tow"]-prior[0]) % WEEK_MS)/1000 if prior else None
-        if dt == 0 and last_fix_ms is not None and abs(ms-last_fix_ms) < 3000:
-            continue
         ok_dt = dt is not None and 0.02 <= dt <= 3 and last_fix_ms is not None and 0 <= ms-last_fix_ms <= 3500
         result = {key: row[key] for key in ("sequence", "uptime_ms", "utc_ms", "phase")}
         result.update(lat_deg=pvt["lat"], lon_deg=pvt["lon"], ellipsoid_m=pvt["ellipsoid"],
@@ -137,7 +165,8 @@ def reconstruct(rows, pad=None):
                       speed_accuracy_m_s=pvt["speed_acc"], gnss_tow_ms=pvt["tow"],
                       fix_type=pvt["fix_type"], satellites=pvt["satellites"],
                       ground_speed_m_s=pvt["ground_speed"], course_deg=pvt["course"],
-                      course_accuracy_deg=pvt["course_acc"], pdop=pvt["pdop"])
+                      course_accuracy_deg=pvt["course_acc"], pdop=pvt["pdop"],
+                      gnss_summary_mismatch=pvt["summary_mismatch"], gnss_segment=gnss_segment)
         result.update(vector_columns("position", position, "m"))
         result.update(vector_columns("velocity", velocity, "m_s"))
         if ok_dt:
@@ -166,7 +195,8 @@ def reconstruct(rows, pad=None):
 
 def read_segments(paths):
     # A failed card sync can replay the most recent batch in a new segment.
-    last_sequence = last_time = -1
+    last_sequence = None
+    last_time = -1
     recent = OrderedDict()
     for path in paths:
         with path.open("r", encoding="ascii", errors="replace", newline="") as stream:
@@ -183,15 +213,19 @@ def read_segments(paths):
                 except (KeyError, ValueError, TypeError):
                     continue
                 signature = (ms, row.get("utc_ms"), row.get("phase"), row.get("record"), row.get("measurements"))
-                if seq <= last_sequence:
+                if not 0 <= seq <= 0xffffffff:
+                    raise ValueError("Sequence outside the recorder's uint32 range")
+                if seq in recent:
                     if recent.get(seq) != signature:
                         raise ValueError("Sequence overlap differs between files; select segments from one recorder boot")
                     continue
+                if last_sequence is not None and (seq - last_sequence) % (1 << 32) >= (1 << 31):
+                    raise ValueError("Sequence moved backwards outside the retained overlap")
+                if ms < last_time:
+                    raise ValueError("Uptime moved backwards; use segments from one recorder boot")
                 recent[seq] = signature
                 if len(recent) > 512:
                     recent.popitem(last=False)
-                if ms < last_time:
-                    raise ValueError("Uptime moved backwards; use segments from one recorder boot")
                 last_sequence, last_time = seq, ms
                 yield row
 
@@ -216,13 +250,16 @@ def main():
         pad = PadNedReplay(REPLAY_ACCEL_PSD)
         columns = [*OUTPUT, *COLUMNS]
     count = 0
+    diagnostics = Counter()
     try:
         with tempfile.TemporaryFile(mode="w+", newline="", encoding="utf-8") as work:
             writer = csv.DictWriter(work, fieldnames=columns)
             writer.writeheader()
-            for values in reconstruct(read_segments(args.logs), pad):
+            for values in reconstruct(read_segments(args.logs), pad, diagnostics):
                 writer.writerow({k: round(v, 7) if isinstance(v, float) else v for k, v in values.items()})
                 count += 1
+            if diagnostics["summary_mismatches"]:
+                print(f"GNSS summary discrepancies: {diagnostics['summary_mismatches']}", file=sys.stderr)
             if count == 0:
                 raise ValueError("No valid full NAV-PVT epochs in input")
             if pad is not None and pad.origin is None:

@@ -11,10 +11,10 @@ typedef struct {
  * receiver N/E/D components. Desktop body-axis projections use Core/BOARD.md. */
 static const Schema schema[KIND_COUNT] = {
     [BOOT] = {"boot", {"schema", "role"}},
-    [IMU] = {"lsm6", {"temp_raw", "gx_raw", "gy_raw", "gz_raw", "ax_raw", "ay_raw", "az_raw"}},
-    [HIGH_G] = {"adxl375", {"ax_raw", "ay_raw", "az_raw"}},
-    [MAGNETIC] = {"mmc5983", {"mx_raw", "my_raw", "mz_raw"}},
-    [MAG_TEMP] = {"mmc_temp", {"temp_raw"}},
+    [IMU] = {"lsm6", {"temp_raw", "gx_raw", "gy_raw", "gz_raw", "ax_raw", "ay_raw", "az_raw", "sample_us32"}},
+    [HIGH_G] = {"adxl375", {"ax_raw", "ay_raw", "az_raw", "read_count", "overrun_reads", "archive_only"}},
+    [MAGNETIC] = {"mmc5983", {"mx_raw", "my_raw", "mz_raw", "archive_only"}},
+    [MAG_TEMP] = {"mmc_temp", {"temp_raw", "archive_only"}},
     [PRESSURE] = {"ms5611",
                   {"d1", "d2", "pressure_pa", "temp_centi_c", "reference_pa", "relative_mm",
                    "relative_valid", "filtered_mm"}},
@@ -136,7 +136,8 @@ size_t record_csv(const Record *r, char *out, size_t cap) {
         for (size_t i = 0; i < RECORD_WORDS && schema[r->kind].fields[i]; i++) {
             const char *field = schema[r->kind].fields[i];
             if (r->kind == PPS || r->kind == HEALTH || r->kind == SD_STATUS ||
-                strcmp(field, "sensor_us") == 0) {
+                strcmp(field, "sensor_us") == 0 || strcmp(field, "sample_us32") == 0 ||
+                (r->kind == HIGH_G && (i == 3 || i == 4))) {
                 n = snprintf(out + used, cap - used, "%s%s=%" PRIu32, i ? " " : "", field,
                              (uint32_t)r->value[i]);
             } else {

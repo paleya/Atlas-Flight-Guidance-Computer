@@ -72,6 +72,7 @@ void serial_begin(void) {
     arm(PORT_RADIO);
 }
 void serial_rearm(void) {
+    USB_Device_PollVBUS();
     for (unsigned p = PORT_GNSS; p < PORT_USB; p++) {
         if (restart[p]) {
             taskENTER_CRITICAL();

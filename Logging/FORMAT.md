@@ -59,7 +59,7 @@ One row represents one measurement event. All fields in its final column share t
 
 | Column | Meaning |
 | --- | --- |
-| sequence | Monotonic event number within one recorder boot. Radio decimation naturally creates gaps. The `health.log_drops` field counts recorder queue overflow. |
+| sequence | Unsigned 32-bit event number within one boot. It wraps from 4294967295 to 0 while uptime keeps increasing. Radio decimation naturally creates gaps. The `health.log_drops` field counts recorder queue overflow. |
 | uptime_ms | MCU elapsed milliseconds extended across 32-bit tick wraps. The firmware stamps each record on publication. |
 | utc_ms | Unix epoch milliseconds from the most recently accepted laptop time. Before sync the cell is empty. One-way radio and USB latency affect accuracy. |
 | phase | The observational phase at publication |
@@ -67,6 +67,16 @@ One row represents one measurement event. All fields in its final column share t
 | measurements | Named raw, derived, or status fields for this event |
 
 `pps.capture_us32` is the latched timer register in microseconds modulo 2³². This records the edge independently of scheduling latency. NAV-PVT carries the GNSS measurement epoch and its UTC validity fields. Accepted laptop UTC has its own source record and can change on a later sync.
+
+`lsm6.sample_us32` records the 1 MHz hardware counter at the primary sensor interrupt. The raw gyro display differentiates successive counts over this capture interval, including through wrap. Older raw IMU rows only support the coarser publication-millisecond derivative, which the dashboard labels. The Cartesian, polar and angular diagnostic records also write `sample_us32` as unsigned decimal. To read an older negative value for that field, add 4294967296. Use modulo 2³² subtraction for short intervals.
+
+The ADXL375 converts at 1,600 Hz. The recorder reads the latest ready XYZ once per observed 960 Hz IMU cycle. In each `adxl375` row, `read_count` counts successful data reads since boot and `overrun_reads` counts reads whose status reported at least one overwritten conversion. Both counters wrap modulo 2³². Several overwritten conversions can set the same flag. On a recorder card, count the `adxl375` rows in a half-open uptime interval and divide by its duration in seconds for the retained rate. Gaps in `read_count` show successful reads missing between retained rows. Sensor overwrites and recorder queue drops have separate counters. [ADXL375 overrun flag, p. 14](https://www.analog.com/media/en/technical-documentation/data-sheets/adxl375.pdf#page=14)
+
+If the primary IMU fails or its interrupt stops, the motion task continues polling healthy SPI2 sensors. These `adxl375`, `mmc5983` and `mmc_temp` rows carry `archive_only=1`. They enter the archive independently of the estimator. With no primary interrupts, polling follows the task’s 20 ms wait and servicing time. A value of 0 identifies the normal acquisition path. Earlier logs omit these counters and flags.
+
+For a full `gnss` row, the 92-byte NAV-PVT payload supplies position, velocity, fix validity and satellite count. The dashboard and exporter compare every supplied integer summary field against that payload and report discrepancies. Compact `location` and `nav_track` rows use their supplied fields. For full valid fixes, observation age runs from the first publication of each receiver epoch. Repeated time-of-week values keep that age, including through a loss of fix. A valid receiver date can identify the same time of week in a later week. Raw packets retain their own publication timestamps.
+
+The postflight export adds `gnss_summary_mismatch` (1 for a conflicting source row) and `gnss_segment` (increments across an observed fix loss). The dashboard keeps these breaks when it reduces plot history or reads an estimates CSV. Earlier estimates files can only show gaps evidenced by their own rows.
 
 Chip values use native axes. LSM6 acceleration is 0.488 mg/count and angular rate is 0.070 °/s/count at the configured ranges. ADXL375 acceleration is nominally 49 mg/count. MMC5983MA fields use an unsigned midpoint of 131072 and nominal 16384 counts/gauss. The SH-2 rotation fields use Q14 for the quaternion, milliradians for accuracy and the hub's quality code. Pressure uses Pa, temperature uses hundredths of °C, and rail values use mV. Device status code zero indicates a successful driver operation. A value of -999 in the aggregate device row indicates that initial setup is pending.
 

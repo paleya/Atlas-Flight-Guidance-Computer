@@ -67,14 +67,27 @@ function decodeReceiver(hex) {
   const view = new DataView(bytes.buffer);
   const valid = bytes[11];
   const pad = n => String(n).padStart(2, '0');
+  const date = [String(view.getUint16(4, true)).padStart(4, '0'), pad(bytes[6]), pad(bytes[7])].join('-');
+  const midnight = (valid & 1) ? Date.parse(date) : NaN;
+  const validDate = Number.isFinite(midnight) && new Date(midnight).toISOString().slice(0, 10) === date;
+  const towMs = view.getUint32(0, true);
+  const lon = view.getInt32(24, true), lat = view.getInt32(28, true);
+  const valid3d = [3, 4].includes(bytes[20]) && Boolean(bytes[21] & 1) && !(bytes[78] & 1) &&
+      towMs < 604800000 && Math.abs(lat) <= 900000000 && Math.abs(lon) <= 1800000000;
   return {
-    towMs: view.getUint32(0, true),
-    date: valid & 1 ? [view.getUint16(4, true), pad(bytes[6]), pad(bytes[7])].join('-') : null,
+    towMs,
+    date: validDate ? date : null,
+    epochDay: validDate ? midnight / 86400000 : null,
     time: valid & 2 ? [bytes[8], bytes[9], bytes[10]].map(pad).join(':') : null,
     resolved: Boolean(valid & 4),
     timeAccuracyNs: view.getUint32(12, true),
     fractionNs: view.getInt32(16, true),
-    valid3d: [3, 4].includes(bytes[20]) && Boolean(bytes[21] & 1) && !(bytes[78] & 1),
+    valid3d,
+    summary: {
+      fix: bytes[20], ok: Number(valid3d), sv: bytes[23], lat_e7: lat, lon_e7: lon,
+      msl_mm: view.getInt32(36, true), vn_mm_s: view.getInt32(48, true),
+      ve_mm_s: view.getInt32(52, true), vd_mm_s: view.getInt32(56, true)
+    },
     ellipsoidM: view.getInt32(32, true) / 1000,
     horizontalAccuracyM: view.getUint32(40, true) / 1000,
     verticalAccuracyM: view.getUint32(44, true) / 1000,
@@ -113,8 +126,17 @@ export function parseRow(line) {
     }
   }
   const record = {seq: Number(seq), ms: Number(tick), utc: utc ? Number(utc) : null, phase, kind, v};
-  if (kind === 'gnss' && v.pvt_hex)
+  if (v.sample_us32 !== undefined) {
+    if (!Number.isInteger(v.sample_us32) || v.sample_us32 < -0x80000000 || v.sample_us32 > 0xffffffff)
+      return null;
+    v.sample_us32 >>>= 0; // Older firmware emitted the same counter as signed int32.
+  }
+  if (kind === 'gnss' && v.pvt_hex) {
     record.receiver = decodeReceiver(v.pvt_hex);
+    const summary = record.receiver.summary;
+    record.summaryMismatch = Object.keys(summary).some(k => k in v && v[k] !== summary[k]);
+    Object.assign(v, summary);
+  }
   return record;
 }
 
@@ -135,6 +157,11 @@ export function position(record) {
   };
 }
 
+function laterSequence(candidate, previous) {
+  const distance = (candidate - previous) >>> 0;
+  return distance > 0 && distance < 0x80000000;
+}
+
 export class Session {
   constructor() {
     this.latest = {};
@@ -143,6 +170,13 @@ export class Session {
     this.next = 0;
     this.last = null;
     this.lastFix = null;
+    this.lastGnssPacket = null;
+    this.lastReceiverTow = null;
+    this.lastReceiverDay = null;
+    this.gnssSegment = 0;
+    this.summaryMismatches = 0;
+    this.pendingBoot = null;
+    this.startupTimes = new Map();
     this.records = 0;
     this.bad = 0;
     this.generation = 0;
@@ -153,21 +187,37 @@ export class Session {
       slot = 'gnss';
     if (r.kind === 'height')
       slot = 'ms5611';
-    const existing = this.latest[slot];
-    const restarted = existing && r.ms + 1000 < existing.ms && r.seq < existing.seq;
-    const bootAgain = r.kind === 'boot' && r.seq === 1 && this.last &&
-        this.last.ms > r.ms + 1000 && (existing || ['landed', 'recovered'].includes(this.last.phase));
-    if (restarted || bootAgain)
-      Object.assign(this, new Session(), {generation: this.generation + 1});
-    if (this.latest[slot] && this.latest[slot].seq === r.seq)
-      return;
+    const existing = slot === 'gnss' ? this.lastGnssPacket : this.latest[slot];
+    const behind = this.last && r.ms < this.last.ms;
+    const boot = r.kind === 'boot' && r.seq === 1 && r.phase === 'calibration';
+    if (boot && this.last) {
+      if (existing && existing.ms !== r.ms) {
+        Object.assign(this, new Session(), {generation: this.generation + 1});
+      } else if (behind) {
+        this.pendingBoot = r;
+        return;
+      }
+    } else if (this.pendingBoot && !boot) {
+      const candidate = this.pendingBoot;
+      if (!behind) this.pendingBoot = null;
+      if (behind && slot !== 'gnss' && existing && this.startupTimes.get(r.seq) !== r.ms &&
+          r.ms < existing.ms && r.seq < existing.seq && r.seq > 1 &&
+          r.ms >= candidate.ms && r.phase === 'calibration') {
+        Object.assign(this, new Session(), {generation: this.generation + 1});
+        this.add(candidate);
+      }
+    }
     // A round-robin link can interleave sources out of acquisition order.
-    if (this.latest[slot] && (this.latest[slot].ms > r.ms ||
-        (this.latest[slot].ms === r.ms && this.latest[slot].seq > r.seq)))
+    const previousSlot = slot === 'gnss' ? this.lastGnssPacket : this.latest[slot];
+    if (previousSlot && (previousSlot.seq === r.seq || previousSlot.ms > r.ms || (previousSlot.ms === r.ms &&
+        !laterSequence(r.seq, previousSlot.seq))))
       return;
     if (r.kind==='lsm6') {
       const previous=this.latest.lsm6;
-      const interval=previous?(r.ms-previous.ms)/1000:0;
+      const publishedMs = previous ? r.ms - previous.ms : 0;
+      const captured = previous?.v.sample_us32 !== undefined && r.v.sample_us32 !== undefined;
+      const interval = captured && publishedMs >= 0 && publishedMs <= 1000 ?
+          ((r.v.sample_us32 - previous.v.sample_us32) >>> 0) / 1e6 : publishedMs / 1000;
       const values={};
       for(const axis of ['x','y','z']) {
         const field='g'+axis+'_raw';
@@ -177,12 +227,34 @@ export class Session {
         if (interval>0 && interval<=1 && Number.isFinite(previous.v[field]))
           values[axis+'_deg_s2']=Math.round((r.v[field]-previous.v[field])*0.07/interval*1000)/1000;
       }
-      this.latest.angular={...r,kind:'angular',v:values};
+      this.latest.angular={...r,kind:'angular',coarseTiming:!captured,v:values};
     }
-    this.latest[slot] = r;
-    if ((slot === 'gnss' || slot === 'estimate') && position(r) &&
-        (!this.lastFix || r.ms >= this.lastFix.ms))
-      this.lastFix = r;
+    let observation = r;
+    if (slot === 'estimate') {
+      if (Number.isSafeInteger(r.v.gnss_segment) && r.v.gnss_segment >= 0) this.gnssSegment = r.v.gnss_segment;
+      if (r.v.gnss_summary_mismatch === 1) this.summaryMismatches++;
+    }
+    if (slot === 'gnss') {
+      this.lastGnssPacket = r;
+      if (r.summaryMismatch) this.summaryMismatches++;
+      if (r.receiver && position(r)) {
+        // Equal time-of-week can also recur on a different GPS week.
+        const day = r.receiver.epochDay;
+        const newWeek = day !== null && this.lastReceiverDay !== null && day - this.lastReceiverDay >= 7;
+        if (this.lastReceiverTow === r.receiver.towMs && !newWeek) {
+          observation = this.latest.gnss;
+          if (this.lastReceiverDay === null) this.lastReceiverDay = day;
+        } else {
+          this.lastReceiverTow = r.receiver.towMs;
+          this.lastReceiverDay = day;
+        }
+      }
+      if (position(this.latest.gnss) && !position(observation)) this.gnssSegment++;
+    }
+    this.latest[slot] = observation;
+    if ((slot === 'gnss' || slot === 'estimate') && position(observation) &&
+        (!this.lastFix || observation.ms >= this.lastFix.ms))
+      this.lastFix = observation;
     if (slot === 'last_location' && position(r) && Number.isSafeInteger(r.v.fix_age_ms) &&
         r.v.fix_age_ms >= 0 && r.v.fix_age_ms <= r.ms) {
       const ms = r.ms - r.v.fix_age_ms;
@@ -190,7 +262,10 @@ export class Session {
         this.lastFix = {...r, ms, utc: r.utc ? r.utc - r.v.fix_age_ms : null};
     }
     this.records++;
-    if (!this.last || r.ms > this.last.ms || (r.ms === this.last.ms && r.seq > this.last.seq))
+    // A previously seen startup row cannot corroborate another boot with the same timestamp.
+    if (this.startupTimes.size < 512 && r.phase === 'calibration') this.startupTimes.set(r.seq, r.ms);
+    if (!this.last || r.ms > this.last.ms || (r.ms === this.last.ms &&
+        laterSequence(r.seq, this.last.seq)))
       this.last = r;
     const prior = this.samples.at(-1)?.last;
     const event = this.last === r && (r.kind === 'apogee_report' ||
@@ -212,6 +287,6 @@ export class Session {
       this.samples.push(this.snapshot());
   }
   snapshot() {
-    return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix};
+    return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix, gnssSegment: this.gnssSegment};
   }
 }

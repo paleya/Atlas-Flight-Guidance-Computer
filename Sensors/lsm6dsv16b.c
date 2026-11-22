@@ -41,6 +41,7 @@ bool lsm_poll(uint32_t sample_us) {
         r.value[i] = (int16_t)read_u16le(data + 2 * i);
     }
     estimator_step(&r,sample_us,current_phase());
+    r.value[7] = (int32_t)sample_us;
     publish(&r);
     if (collecting_bias && current_phase() == CALIBRATION) {
         Record result = {.kind = GYRO_BIAS};

@@ -72,6 +72,23 @@ static void report_estimate(void) {
     r=(Record){.kind=ESTIMATOR_TIMING,.value={(int32_t)s.worst_step_us,(int32_t)s.worst_replay_us}};
     publish(&r);
 }
+static void poll_high_g(bool *available, SensorReadMode mode) {
+    if (*available && !adxl_poll(mode)) {
+        *available = false;
+        set_device_status(DEV_ADXL, 1);
+    }
+}
+
+static void poll_magnetic(bool *available, SensorReadMode mode, uint32_t now, uint32_t *last_poll) {
+    if (*available && now - *last_poll >= 5) {
+        *last_poll = now;
+        if (!mmc_poll(mode)) {
+            *available = false;
+            set_device_status(DEV_MMC, 1);
+        }
+    }
+}
+
 void ReadMotionTask(void *argument) {
     (void)argument;
     if (ATLAS_GROUND) for (;;) { service_alive(TASK_MOTION); osDelay(500); }
@@ -114,6 +131,9 @@ void ReadMotionTask(void *argument) {
             flight_roll_fault(); flight_actuator_service(__HAL_TIM_GET_COUNTER(&htim2));
             now=HAL_GetTick();
             if (now-last_report>=100) { last_report=now; report_estimate(); }
+            /* SPI2 still provides raw archive data when the separate SPI3 IMU is offline. */
+            poll_high_g(&adxl, SENSOR_ARCHIVE_ONLY);
+            poll_magnetic(&mmc, SENSOR_ARCHIVE_ONLY, now, &last_mag);
             continue;
         }
         uint32_t edges, stamp, after;
@@ -123,7 +143,7 @@ void ReadMotionTask(void *argument) {
         if (elapsed>1) estimator_gap(elapsed-1);
         uint32_t began=__HAL_TIM_GET_COUNTER(&htim2);
         if (began-stamp>1500u) estimator_gap(1);
-        if (adxl && !adxl_poll()) { adxl=false; set_device_status(DEV_ADXL,1); }
+        poll_high_g(&adxl, SENSOR_NORMAL_READ);
         if (!lsm_poll(stamp)) { estimator_gap(1); lsm=false; set_device_status(DEV_LSM,1); }
         EstimatorControlSample sample; estimator_control_sample(&sample);
         FlightMotion evidence={.time_ms=uptime_ms(),.valid=sample.valid && sample.time_us==stamp,
@@ -136,10 +156,7 @@ void ReadMotionTask(void *argument) {
         submit_flight_motion(&evidence);
         flight_roll_step(stamp);
         now=HAL_GetTick();
-        if (mmc && now-last_mag>=5) {
-            last_mag=now;
-            if (!mmc_poll()) { mmc=false; set_device_status(DEV_MMC,1); }
-        }
+        poll_magnetic(&mmc, SENSOR_NORMAL_READ, now, &last_mag);
         if (now-last_report>=100) { last_report=now; report_estimate(); }
         estimator_timing(__HAL_TIM_GET_COUNTER(&htim2)-began);
     }

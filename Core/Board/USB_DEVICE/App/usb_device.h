@@ -82,6 +82,8 @@ void MX_USB_DEVICE_Init(void);
  * -- Insert functions declaration here --
  */
 /* USER CODE BEGIN FD */
+/* The serial task owns USB attachment and class teardown. */
+void USB_Device_PollVBUS(void);
 
 /* USER CODE END FD */
 /**

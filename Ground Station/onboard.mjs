@@ -14,9 +14,13 @@ export function onboardMotion(latest, now) {
     .map(([label, prefix, unit]) => ({label,
       cartesian: ['n','e','d'].map(axis => scalar(r.v[prefix + axis + '_' + unit], 1000)),
       polar: [scalar(polar[prefix + '_' + unit], 1000), scalar(polar[prefix + '_az_urad'], 1e6), scalar(polar[prefix + '_el_urad'], 1e6)]}));
-  for (const v of vectors) if (v.polar[0] === null) {
-    const [n,e,d] = v.cartesian, radius = Math.hypot(n,e,d);
-    v.polar = [radius, radius > 1e-6 ? Math.atan2(e,n) : null, radius > 1e-6 ? Math.atan2(-d,Math.hypot(n,e)) : null];
+  for (const v of vectors) {
+    const [n,e,d] = v.cartesian, horizontal = Math.hypot(n,e);
+    if (v.polar[0] === null) {
+      const radius = Math.hypot(horizontal,d);
+      v.polar = [radius, Math.atan2(e,n), radius > 1e-6 ? Math.atan2(-d,horizontal) : null];
+    }
+    if (horizontal === 0) v.polar[1] = null;
   }
   return {altitude: -vectors[0].cartesian[2], speed: Math.hypot(...vectors[1].cartesian), vectors,
     angularRate: ['x','y','z'].map(axis => scalar(a['w' + axis + '_urad_s'], 1e6)),

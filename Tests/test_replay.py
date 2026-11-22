@@ -1,4 +1,5 @@
 import csv
+from collections import Counter
 import io
 import math
 import struct
@@ -46,7 +47,49 @@ class Reconstruction(unittest.TestCase):
         out = list(postflight.reconstruct([self.sample(0,1000),
                    self.sample(1000,2000,valid=False),self.sample(2000,3000)]))
         self.assertEqual(len(out),2)
+        self.assertEqual([row["gnss_segment"] for row in out], [0, 1])
         self.assertNotIn("acceleration_east_m_s2",out[-1])
+
+    def test_frozen_epoch_through_fix_loss_and_week_rollover(self):
+        rows = [self.sample(i*1000, 604799000) for i in range(7)]
+        rows.extend([self.sample(7000, 604799900, valid=False), self.sample(8000, 604799000),
+                     self.sample(9000, 0)])
+        output = list(postflight.reconstruct(rows))
+        self.assertEqual([int(r["uptime_ms"]) for r in output], [0, 9000])
+        self.assertEqual([r["gnss_segment"] for r in output], [0, 1])
+        self.assertNotIn("acceleration_east_m_s2", output[-1])
+
+    def test_same_tow_in_separate_dated_weeks(self):
+        def dated(ms, day):
+            row = self.sample(ms, 0)
+            raw = bytearray.fromhex(row["measurements"].split("=")[1])
+            struct.pack_into("<HBB", raw, 4, 2026, 11, day)
+            raw[11] = 1
+            return {**row, "measurements": "pvt_hex=" + raw.hex()}
+        rows = [self.sample(0, 0), dated(1000, 20), dated(6000, 20), dated(604800000, 27)]
+        self.assertEqual([int(r["uptime_ms"]) for r in postflight.reconstruct(rows)], [0, 604800000])
+
+    def test_receiver_payload_wins_and_invalid_conflicts_are_counted(self):
+        good, bad = self.sample(0, 1000), self.sample(1000, 2000, valid=False)
+        good["measurements"] += " lat_e7=9876543 sv=1 ok=0"
+        bad["measurements"] += " ok=1"
+        diagnostics = Counter()
+        output = list(postflight.reconstruct([good, bad], diagnostics=diagnostics))
+        self.assertEqual(len(output), 1)
+        self.assertEqual((output[0]["lat_deg"], output[0]["satellites"]), (0, 11))
+        self.assertEqual(output[0]["gnss_summary_mismatch"], 1)
+        self.assertEqual(diagnostics["summary_mismatches"], 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, destination = Path(tmp) / "invalid.csv", Path(tmp) / "out.csv"
+            with source.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=bad)
+                writer.writeheader()
+                writer.writerow(bad)
+            run = subprocess.run([sys.executable, "-B", postflight.__file__, str(source), "-o", str(destination)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("GNSS summary discrepancies: 1", run.stderr)
+            self.assertFalse(destination.exists())
 
     def test_malformed_fix_breaks_the_derivative(self):
         short = {**self.sample(1000, 2000), "measurements": "pvt_hex=01"}
@@ -76,6 +119,16 @@ class Reconstruction(unittest.TestCase):
         overlap = {**rows[1], "phase": "landed"}
         with self.assertRaises(ValueError):
             list(postflight.read_segments([first,segment("different.csv",[overlap])]))
+
+        wrapped = [{**self.sample(t, 1000+t), "sequence": str(seq)} for t, seq in
+                   [(5000, 0xfffffffe), (5001, 0xffffffff), (5001, 0), (5002, 1)]]
+        paths = [segment("before.csv", wrapped[:3]), segment("after.csv", wrapped[1:])]
+        self.assertEqual(list(postflight.read_segments(paths)), wrapped)
+        for different in ({**wrapped[1], "phase": "landed"},
+                          {**wrapped[-1], "sequence": "4294967293"},
+                          {**wrapped[-1], "sequence": "2", "uptime_ms": "5"}):
+            with self.subTest(different=different), self.assertRaises(ValueError):
+                list(postflight.read_segments([*paths, segment("conflict.csv", [different])]))
 
     def test_fixture(self):
         out = list(postflight.reconstruct(postflight.read_segments([ROOT/"Tests"/"synthetic-bench.csv"])))
