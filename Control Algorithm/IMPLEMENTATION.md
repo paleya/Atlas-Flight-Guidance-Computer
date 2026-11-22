@@ -230,3 +230,9 @@ integration, invalid inputs, and a closed-loop rigid-body simulation. It also
 checks PWM register behavior, 10248 evaluations of all six loads against an independent
 double-precision source oracle, and 35/60-tick GNSS latency with simulated
 preemption/reset and retained-history comparisons. Both firmware roles build.
+
+The separate host `roll_disturbance_comparison` study compares PD and three
+nonzero integral gains under hypothetical persistent torques, actuator limits,
+and selected plant mismatch. Its scenarios, results and limitations are in the
+[integral-control study](../Docs/Roll-Integral-Study.md); they do not validate a
+flight gain or the assumed aerodynamics.

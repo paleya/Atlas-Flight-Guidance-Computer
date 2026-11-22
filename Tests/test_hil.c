@@ -71,6 +71,21 @@ int main(void) {
     int32_t low_speed=abs(roll.value[8]);
     scenario[0]=300000; CHECK(!strcmp(hil_request(HIL_SET,102,100,scenario,0),"OK")); advance(100);
     CHECK(abs(roll.value[8])<low_speed && abs(roll.value[8])>0);
+    /* Trip the altitude and speed gates separately from the same active state. */
+    const struct { int32_t speed,altitude,inhibit; } trips[]={
+        {scenario[0],0,ROLL_INHIBIT_MODEL}, {0,scenario[1],ROLL_INHIBIT_ENVELOPE}
+    };
+    for (unsigned i=0;i<sizeof trips/sizeof trips[0];i++) {
+        CHECK(roll.value[1] && hil_integral()!=0.0f);
+        int32_t changed[6]={trips[i].speed,trips[i].altitude};
+        CHECK(!strcmp(hil_request(HIL_SET,200+2*i,100,changed,0),"OK"));
+        advance(1);
+        CHECK(hil_enabled() && !roll.value[1] && (roll.value[2]&trips[i].inhibit));
+        CHECK(hil_integral()==0.0f);
+        neutral();
+        CHECK(!strcmp(hil_request(HIL_SET,201+2*i,100,scenario,0),"OK"));
+        advance(2);
+    }
     CHECK(!strcmp(hil_request(HIL_REFERENCE,103,100,NULL,0),"OK")); advance(3); neutral();
     live.gyro_x_rad_s=0.21f; advance(30);
     CHECK(abs(roll.value[5]-200000)<=1 && pwm[0]<1520 && pwm[1]>1520);
