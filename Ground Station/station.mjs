@@ -1,0 +1,736 @@
+import {drawCharts} from './plots.mjs';
+import {bodySensorReadings} from './body-axes.mjs';
+import {onboardMotion, pyroModes, pyroStages, continuityNames} from './onboard.mjs';
+import {AscentReview, reviewedPhase} from './ascent-review.mjs';
+import {estimateHeader, frame, header, parseEstimate, parseRow, position, Session, unframe} from './protocol.mjs';
+
+const $ = id => document.getElementById(id);
+let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
+let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
+let recovered = false, lastDraw = '', bridge = null;
+let hilOwned = 0, hilStartedAt = 0, hilSeen = false, hilLastPing = 0, hilReportAt = null;
+const titles = {
+  estimated_motion: 'ESKF position, velocity and acceleration · NED',
+  estimated_polar: 'ESKF polar vectors · SI / radians',
+  estimated_angular: 'ESKF angular motion · MARC body axes',
+  pyro_status: 'Deployment controller',
+  hil_status: 'HIL bench session · simulated scenario',
+  roll_control: 'Roll controller',
+  servo_output: 'PWM3–6 actuator output',
+  apogee_report: 'Apogee report',
+  flight_status: 'Flight status',
+  last_location: 'Last valid GNSS position',
+  rail_check: 'Calibration voltage checks',
+  sensor_check: 'Calibration sensor checks',
+  camera: 'RunCam Split 4 V2',
+  angular: 'Angular motion · LSM6 chip axes',
+  sd: 'SD recording',
+  estimate: 'Post-flight estimate',
+  lsm6: 'LSM6DSV16B · chip axes',
+  adxl375: 'ADXL375 · chip axes',
+  mmc5983: 'MMC5983MA · chip axes',
+  mmc_temp: 'MMC temperature',
+  ms5611: 'MS5611',
+  ms5611_prom: 'Pressure PROM',
+  bno_accel: 'BNO accelerometer · raw SH-2 report',
+  bno_gyro: 'BNO gyroscope · raw SH-2 report',
+  bno_mag: 'BNO magnetometer · raw SH-2 report',
+  bno_rotation: 'BNO rotation · SH-2 report',
+  gnss: 'NEO-M9N',
+  pps: 'GNSS PPS',
+  adc: 'ADC counts',
+  rails: 'Power rails',
+  continuity: 'Continuity',
+  radio: 'RFD900x',
+  health: 'Recorder health',
+  device: 'Device status',
+  gyro_bias: 'Stationary gyro bias · LSM6 chip axes',
+  devices: 'Sensor health',
+  nav_track: 'GNSS motion',
+  location: 'GNSS location',
+  height: 'Relative height',
+  time: 'Time sync',
+  boot: 'Startup',
+  phase: 'Phase change'
+};
+const deviceNames =
+    ['', 'LSM6DSV16B', 'ADXL375', 'MMC5983MA', 'MS5611', 'BNO085', 'NEO-M9N', 'ADC'];
+const age = t =>
+    t < 1000 ? Math.max(0, Math.round(t)) + ' ms' : (Math.max(t, 0) / 1000).toFixed(1) + ' s';
+const uptime = t => new Date(t).toISOString().slice(11, 19) +
+    (t >= 86400000 ? ' +' + Math.floor(t / 86400000) + 'd' : '');
+const deviceState = (gnss, value) => gnss && [1, 2, 3].includes(value) ?
+    ['', 'NAV-PVT missing or stale', 'awaiting configuration ACK', 'configuration rejected'][value] :
+    value === 0 ? 'ready' : value === -999 ? 'starting' : 'error ' + value;
+function notice(s) {
+  $('notice').textContent = s;
+}
+function message(s) {
+  $('command-status').textContent = s;
+}
+function stopAck() {
+  if (ack) {
+    clearTimeout(ack.timer);
+    clearTimeout(ack.retry);
+  }
+  ack = null;
+}
+function resetSession() {
+  hilOwned = 0; hilSeen = false; hilReportAt = null;
+  session = new Session();
+  bridge = null;
+  recovered = false;
+  lastDraw = '';
+  lastRx = lastAdvance = null;
+  stopAck();
+}
+function view() {
+  if (mode === 'replay')
+    return session.samples[Number($('scrub').value)] || null;
+  return session.last ? session.snapshot() : null;
+}
+function reading(row, time) {
+  if (row.kind === 'sensor_check') {
+    if (time - row.ms > 3000) return 'Stale sensor checks';
+    return Object.entries(row.v).map(([key, value]) => key + ' ' +
+        (['waiting for sample', 'plausible', 'check reading'][value] || 'unknown')).join(' · ');
+  }
+  if (row.kind === 'rail_check') {
+    if (time - row.ms > 1000) return 'Stale voltage checks';
+    const labels = ['unverified', 'low', 'in range', 'high'];
+    return [['3.3 V', 'rail3v3'], ['8.4 V', 'rail8v4'], ['5 V', 'rail5v'], ['Input', 'vin']]
+        .map(([rail, key]) => rail + ' ' + (labels[row.v[key]] || 'unknown')).join(' · ');
+  }
+  if (row.kind === 'camera') {
+    if (time - row.ms > 5000) return 'Last camera report is stale';
+    if (!row.v.connected) return 'No UART response';
+    const mode = row.v.assumed === 2 ? 'recording' : 'standby';
+    const needsMode = (row.v.features & 0xc0) !== 0xc0 && (row.v.features & 1) && !row.v.assumed;
+    const status = ['Offline', needsMode ? 'Confirm video standby or recording before On-Pad' :
+        'UART connected', 'Waiting for UART',
+      (row.v.desired === 2 ? 'Start' : 'Stop') + ' sent · recording state unconfirmed',
+      'Confirm the observed camera mode in calibration', 'Recording control unsupported',
+      'Operator confirmed ' + mode];
+    const controls = (row.v.features & 0xc0) === 0xc0 ? 'direct start/stop' :
+        (row.v.features & 1) ? 'shutter toggle available' : 'limited control';
+    return (status[row.v.status] || 'Unknown status') + ' · ' + controls;
+  }
+  if (row.kind === 'apogee_report') {
+    const peak = (row.v.peak_relative_mm / 1000).toFixed(1) + ' m above pressure reference';
+    if (row.v.velocity_valid !== 1) return peak + ' · velocity unavailable at confirmation';
+    const ned = ['vn_mm_s', 've_mm_s', 'vd_mm_s'].map(k => (row.v[k] / 1000).toFixed(1));
+    return peak + ' · N/E/D ' + ned.join(' / ') + ' m/s · fix ' + age(row.v.fix_age_ms) +
+        ' old at confirmation';
+  }
+  if (row.kind === 'flight_status') return row.phase;
+  if (row.kind === 'sd') {
+    const s = row.v;
+    if (!s.file_bytes)
+      return 'Waiting for a writable card';
+    const name = 'A' + String(s.file_no).padStart(7, '0') + '.CSV';
+    const fileState = s.finalized ? name + ' (closed after landing)' : s.online ? name : name + ' (offline)';
+    return [fileState, s.file_rows + ' synced rows',
+            s.file_bytes + ' bytes', 'last sequence ' + s.last_seq, s.pending_rows + ' rows in batch',
+            'last write ' + s.batch_bytes + ' B in ' + s.sync_ms + ' ms',
+            'longest write ' + s.peak_sync_ms + ' ms'].join(' · ');
+  }
+  if (row.kind === 'estimate')
+    return Object.entries(row.v)
+        .filter(([key]) => !/^(position|velocity|acceleration)_/.test(key))
+        .map(([k, v]) => k + '=' + Number(v.toFixed(4))).join('  ');
+  if (row.kind === 'gyro_bias') {
+    const axes = ['x', 'y', 'z'].map(axis => {
+      const value = row.v['g' + axis + '_raw'];
+      return axis.toUpperCase() + ' ' + (Number.isFinite(value) ? (value * 0.07).toFixed(2) : '–');
+    });
+    return axes.join(', ') + ' °/s · ' + row.v.samples + ' quiet samples';
+  }
+  if (row.kind === 'devices')
+    return Object.entries(row.v)
+        .map(([k, v]) => k + ' ' + deviceState(k === 'gnss', v))
+        .join('  ');
+  if (row.kind === 'device')
+    return (deviceNames[row.v.device_id] || row.v.device_id) + ' · ' +
+        deviceState(row.v.device_id === 6, row.v.result);
+  if (row.kind === 'continuity')
+    return Object.entries(row.v)
+        .map(([k, v]) =>
+                 k + ' ' + (['unknown', 'open indication', 'closed indication'][v] || 'unknown'))
+        .join('  ');
+  return Object.entries(row.v)
+      .filter(([k]) => k !== 'pvt_hex')
+      .map(([k, v]) => {
+        if (k.endsWith('_mv'))
+          return k.slice(0, -3) + ' ' + (v < 0 ? 'unavailable' : (v / 1000).toFixed(2) + ' V');
+        return k + '=' + v;
+      })
+      .join('  ');
+}
+const vectorTypes = [
+  ['position', 'm', 'Position (m)'],
+  ['velocity', 'm_s', 'Velocity (m/s)'],
+  ['acceleration', 'm_s2', 'Acceleration (m/s²)']
+];
+function renderVectors(estimate) {
+  $('vectors').hidden = !estimate;
+  if (!estimate)
+    return;
+  const body = document.createDocumentFragment();
+  for (const [name, unit, label] of vectorTypes) {
+    const row = document.createElement('tr');
+    const quantity = document.createElement('th');
+    quantity.scope = 'row';
+    quantity.textContent = label;
+    row.append(quantity);
+    const fields = ['east', 'north', 'up', 'magnitude'].map(axis => name + '_' + axis + '_' + unit);
+    fields.push(name + '_azimuth_deg', name + '_elevation_deg');
+    for (const field of fields) {
+      const cell = document.createElement('td');
+      const value = estimate.v[field];
+      cell.textContent = Number.isFinite(value) ? Number(value.toFixed(3)).toString() : '—';
+      row.append(cell);
+    }
+    body.append(row);
+  }
+  $('vector-readings').replaceChildren(body);
+}
+function renderReceiver(record, time) {
+  const rx = record?.receiver;
+  $('receiver').hidden = !rx;
+  if (!rx)
+    return;
+  $('gnss-age').textContent = '· sample age ' + age(time - record.ms);
+  const valid = Boolean(position(record));
+  $('gnss-accuracy').textContent = valid ?
+      rx.horizontalAccuracyM.toFixed(2) + ' m / ' + rx.verticalAccuracyM.toFixed(2) + ' m' : '—';
+  $('gnss-ellipsoid').textContent = valid ? rx.ellipsoidM.toFixed(2) + ' m' : '—';
+  $('gnss-ground-speed').textContent = valid ?
+      rx.groundSpeed.toFixed(2) + ' m/s (accuracy ' + rx.speedAccuracy.toFixed(2) + ' m/s)' : '—';
+  $('gnss-course').textContent = valid ?
+      rx.courseDeg.toFixed(2) + '° (accuracy ' + rx.courseAccuracyDeg.toFixed(2) + '°)' : '—';
+  $('gnss-pdop').textContent = valid ? rx.pdop.toFixed(2) : '—';
+  $('gnss-tow').textContent = rx.towMs + ' ms';
+  const receiverTime = [rx.date, rx.time].filter(Boolean).join(' ');
+  const offset = rx.time && rx.fractionNs ?
+      (rx.fractionNs > 0 ? ' +' : ' ') + rx.fractionNs + ' ns' : '';
+  $('gnss-time').textContent = receiverTime ?
+      receiverTime + offset + (rx.resolved ? ' (resolved)' : ' (partial)') : 'Unavailable';
+  $('gnss-time-accuracy').textContent = rx.time ? rx.timeAccuracyNs + ' ns' : '—';
+}
+function renderBodyReadings(latest) {
+  const rows = bodySensorReadings(latest || {});
+  $('body-vectors').hidden = rows.length === 0;
+  const fragment = document.createDocumentFragment();
+  for (const {label, unit, components, ms} of rows) {
+    const tr = document.createElement('tr');
+    const heading = document.createElement('th');
+    heading.scope = 'row';
+    heading.textContent = label + ' (' + unit + ')';
+    tr.append(heading);
+    for (const value of [...components, ms]) {
+      const cell = document.createElement('td');
+      cell.textContent = Number(value.toFixed(3)).toString();
+      tr.append(cell);
+    }
+    fragment.append(tr);
+  }
+  $('body-readings').replaceChildren(fragment);
+}
+function renderOnboard(motion) {
+  $('onboard-vectors').hidden = !motion;
+  if (!motion) return;
+  const fmt = v => Number.isFinite(v) ? String(Number(v.toFixed(4))) : '—';
+  const rows = motion.vectors.map(v => [v.label, ...v.cartesian, ...v.polar]);
+  const fragment = document.createDocumentFragment();
+  for (const row of rows) {
+    const tr = document.createElement('tr');
+    row.forEach((v, i) => { const td = document.createElement(i ? 'td' : 'th'); td.textContent = i ? fmt(v) : v; tr.append(td); });
+    fragment.append(tr);
+  }
+  $('onboard-readings').replaceChildren(fragment);
+  $('onboard-angular').textContent = 'MARC body X / Y / Z · angular rate ' + motion.angularRate.map(fmt).join(' / ') +
+    ' rad/s · angular acceleration ' + motion.angularAcceleration.map(fmt).join(' / ') + ' rad/s²';
+}
+function renderPyro(latest, now) {
+  const s = latest?.pyro_status;
+  const fresh = s && now >= s.ms && now - s.ms < 2000;
+  $('pyro-status').textContent = !fresh ? 'Deployment status unavailable or stale' :
+    (s.v.armed ? 'Armed' : 'Disarmed') + ' · feed ' + (s.v.supply_present ? 'present' : 'absent') +
+    ' · ADC age ' + s.v.sample_age_ms + ' ms' + (s.v.hardware_fault ? ' · hardware fault' : '');
+  for (let n = 1; n <= 5; n++) {
+    const r = latest?.['pyro' + n];
+    $('pyro-readback-' + n).textContent = r && now - r.ms < 2000 ?
+      (pyroModes[r.v.mode] || 'Unknown mode') + (r.v.mode === 2 ? ' at ' + r.v.altitude_mm / 1000 + ' m AGL' : '') +
+      ' · ' + (continuityNames[r.v.continuity] || 'Unknown') + ' · ' + (pyroStages[r.v.stage] || 'Unknown') +
+      ' · ' + r.v.attempts + '/3 pulses' : 'Waiting for channel status';
+  }
+}
+function renderHil(latest, time, now, live, phase) {
+  const r = latest?.hil_status, s = r?.v;
+  const fresh = r && time >= r.ms && time - r.ms < 1500;
+  if (hilOwned && (phase !== 'calibration' || !live ||
+      now - (hilSeen ? hilReportAt : hilStartedAt) >= 1500)) {
+    hilOwned = 0; // A lost session requires an explicit new Start, never automatic resumption.
+  }
+  const own = !!hilOwned && fresh && s.enabled && s.session === hilOwned;
+  const busy = !!hilOwned || !!s?.enabled;
+  $('hil-banner').hidden = !busy;
+  $('hil-banner').textContent = (live ? 'HIL BENCH MODE' : 'Recorded HIL session') +
+      ' · simulated ascending coast · real attitude / rate · deployment inhibited' +
+      (!fresh ? ' · status stale; awaiting neutral confirmation' : '');
+  const reasons = ['not started', 'operator Stop', 'keepalive timeout', 'sensor fault', 'phase changed', 'reset'];
+  $('hil-status').textContent = !fresh ? 'HIL status unavailable or stale' :
+      s.enabled ? (s.ready ? 'Ready · ' : 'Aligning · hold the airframe still · ') +
+          (own ? 'this station owns the session' : 'no keepalive from this page') + ' · lease ' + s.lease_ms + ' ms' :
+          'Inactive · ' + (reasons[s.stop_reason] || 'unknown stop reason');
+  $('hil-readback').textContent = !r ? '' : s.speed_mm_s / 1000 + ' m/s · ' +
+      s.altitude_msl_mm / 1000 + ' m MSL · travel ±' + s.limit_mdeg / 1000 + '° · PWM3–6 signs ' +
+      [s.dir3, s.dir4, s.dir5, s.dir6].join(', ');
+  const roll = latest?.roll_control, servo = latest?.servo_output;
+  const models = ['OK', 'moment limited', 'model not ready', 'outside CFD domain', 'non-monotonic CFD branch', 'invalid model input'];
+  const inhibitions = ['waiting for valid IMU', 'sample timing fault', 'invalid actuator configuration',
+    'waiting for orientation reference', 'outside control speed/ascent envelope', 'CFD unavailable', 'invalid attitude'];
+  const pulses = servo && time - servo.ms < 1000 ? 'PWM3–6: ' + [3,4,5,6].map(n => servo.v['pwm'+n+'_us']).join(' / ') + ' µs' : '';
+  const deg = value => (value * 180 / Math.PI / 1e6).toFixed(2);
+  $('hil-control').textContent = fresh && s.enabled && roll && time - roll.ms < 1000 ?
+      (roll.v.active ? 'Controlling' : 'Neutral') + ' · error ' + deg(roll.v.error_urad) +
+      '° · roll rate ' + deg(roll.v.rate_urad_s) + '°/s · raw fin demand ' + deg(roll.v.fin_urad) +
+      '° · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated ? ' · travel / moment limited' : '') +
+      (roll.v.inhibit ? ' · ' + inhibitions.filter((_,bit) => roll.v.inhibit & (1 << bit)).join(', ') : '') +
+      (pulses ? ' · ' + pulses : '') : pulses;
+  if (own && writer && !disconnecting && now - hilLastPing >= 500) {
+    hilLastPing = now;
+    const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
+    writer.write(new TextEncoder().encode(frame(`C1,${id},HIL_PING,${hilOwned}`))).catch(() => { hilOwned = 0; });
+  }
+  for (const id of ['hil-limit', 'hil-dir3', 'hil-dir4', 'hil-dir5', 'hil-dir6']) $(id).disabled = busy;
+  return {busy, own, fresh};
+}
+function render(force = false) {
+  const snap = view(), live = mode === 'live', now = performance.now();
+  const elapsed = mode !== 'replay' && lastAdvance !== null ? now - lastAdvance : 0;
+  const linkQuiet = live && lastRx !== null && now - lastRx > 6000;
+  const t = (snap?.last.ms || 0) + elapsed, gnss = snap?.latest.estimate || snap?.latest.gnss;
+  const phase = recovered ? 'recovered' : reviewedPhase(snap?.last, session.ascentReview);
+  const fresh = (live || mode === 'replay') && phase !== 'recovered' && gnss && t - gnss.ms < 6000;
+  const fix = fresh ? position(gnss) : null;
+  const displayedPosition = fix || position(snap?.lastFix);
+  const motion = (live || mode === 'replay') && phase !== 'recovered' ? onboardMotion(snap?.latest, t) : null;
+  $('phase').textContent = phase === 'on-pad' ? 'On-Pad' :
+      phase ? phase[0].toUpperCase() + phase.slice(1) : '-';
+  $('alt').textContent = motion ? motion.altitude.toFixed(1) : Number.isFinite(fix?.msl) ? fix.msl.toFixed(1) : '—';
+  $('speed').textContent = motion ? motion.speed.toFixed(1) : Number.isFinite(fix?.speed) ? fix.speed.toFixed(1) : '—';
+  $('alt-label').textContent = motion ? 'Estimated altitude' : 'GNSS altitude';
+  $('alt-source').textContent = motion ? 'ESKF · above launch pad' : 'Mean sea level';
+  $('speed-source').textContent = motion ? 'ESKF velocity magnitude' : 'GNSS velocity magnitude';
+  $('coords').textContent = displayedPosition ?
+      displayedPosition.lat.toFixed(5) + ', ' + displayedPosition.lon.toFixed(5) : '—';
+  if (fix)
+    $('fix').textContent = gnss.kind === 'estimate' ? 'Recorded 3D fix' : gnss.v.sv + ' satellites · 3D fix';
+  else if (snap?.lastFix) {
+    const last = snap.lastFix;
+    const stamp = last.utc ? new Date(last.utc).toISOString() : 'uptime ' + uptime(last.ms);
+    $('fix').textContent = 'Last valid fix · ' + stamp + ' · ' + age(t - last.ms) + ' ago';
+  } else
+    $('fix').textContent = gnss ? 'No valid 3D fix' : 'Waiting for a fix';
+  renderReceiver(gnss, t);
+  renderVectors(snap?.latest.estimate);
+  renderBodyReadings(snap?.latest);
+  renderOnboard(motion);
+  renderPyro(snap?.latest, t);
+  const hil = renderHil(snap?.latest, t, now, live, phase);
+  $('clock').textContent = snap ? 'Uptime ' + uptime(snap.last.ms) : 'Uptime unavailable';
+  if (snap?.last.phase === 'ascent')
+    $('clock').textContent += phase !== 'ascent' ? ' · post-flight estimate' : ' · boost/coast unresolved';
+  $('utc').textContent = snap?.last.utc ? 'Objective UTC ' + new Date(snap.last.utc).toISOString() :
+                                          'Objective UTC unavailable';
+  $('mode').className = 'mode ' + mode;
+  if (live)
+    $('mode').textContent = recovered ? 'Recovered' : linkQuiet ? 'Link quiet' :
+        elapsed > 6000 ? 'Telemetry stale' : 'USB connected';
+  else
+    $('mode').textContent = mode === 'replay' ? 'CSV replay' : mode === 'loading' ? 'Loading CSV' : 'Disconnected';
+  $('quality').textContent = bridge ?
+      'Bridge · ' + bridge[0] + ' frames · ' + bridge[1] + ' CRC/framing errors · ' + bridge[2] +
+          ' USB drops · ' + bridge[3] + ' mirror drops · SD ' + (bridge[4] ? 'open' : 'offline') +
+          (bridge[5] >= 0 ? ' · RSSI ' + bridge[5] : '') :
+      session.bad + ' rejected ' + (session.bad === 1 ? 'record' : 'records');
+  $('records').textContent = session.records.toLocaleString() + ' records';
+  $('connect').textContent = port ? 'Disconnect' : 'Connect USB';
+  $('timeline').hidden = mode !== 'replay';
+  if (snap && mode === 'replay')
+    $('replay-time').textContent = uptime(snap.last.ms);
+  for (const btn of document.querySelectorAll('[data-cmd]')) {
+    const cmd = btn.dataset.cmd;
+    const needsRadio = ['PAD', 'RECOVER', 'PING'].includes(cmd);
+    btn.title = needsRadio && live && !bridge ? 'Connect the laptop to the paired ground bridge.' : '';
+    if (cmd === 'PYRO_DISARM' || cmd === 'HIL_STOP') { btn.disabled = !live || !writer; continue; }
+    btn.disabled = !live || !writer || !!ack || !snap || (elapsed > 6000 && cmd !== 'RECOVER') ||
+        (needsRadio && !bridge) ||
+        !(cmd === 'RECOVER' ? phase === 'landed' :
+            cmd === 'SERVO' ? ['calibration', 'landed'].includes(phase) :
+                              phase === 'calibration' || (cmd === 'TIME' && phase === 'on-pad'));
+    if (hil.busy && !['HIL_SET', 'HIL_REF', 'TIME', 'PING', 'BEEP', 'CAM'].includes(cmd)) btn.disabled = true;
+    if (cmd === 'HIL_START') {
+      const s = snap?.latest.pyro_status;
+      btn.disabled ||= !hil.fresh || hil.busy || !s || t - s.ms >= 2000 || !!s.v.armed || !!s.v.active_mask;
+    }
+    if (cmd === 'HIL_SET' || cmd === 'HIL_REF') btn.disabled ||= !hil.own;
+    if (cmd.startsWith('PYRO_')) {
+      const s = snap?.latest.pyro_status, ch = snap?.latest['pyro' + btn.dataset.channel];
+      const ready = s && t - s.ms < 2000;
+      if (cmd === 'PYRO_CFG') btn.disabled ||= !ready || !!s.v.armed;
+      if (cmd === 'PYRO_ARM') btn.disabled ||= !ready || !!s.v.armed || !s.v.populated_mask || !s.v.supply_present || !!s.v.hardware_fault;
+      if (cmd === 'PYRO_FIRE') btn.disabled ||= !ready || !s.v.armed || !ch || t - ch.ms >= 2000 ||
+        !ch.v.mode || ch.v.continuity !== 2 || ch.v.stage !== 0;
+    }
+  }
+  $('reference').disabled = $('hz').disabled = $('duration').disabled = $('camera-action').disabled =
+      !live || phase !== 'calibration';
+  const rows = Object.values(snap?.latest || {});
+  const body = $('readings');
+  if (rows.length) {
+    const fragment = document.createDocumentFragment();
+    for (const r of rows.sort((a, b) => a.kind.localeCompare(b.kind))) {
+      const tr = document.createElement('tr');
+      for (const text of [titles[r.kind] || r.kind, reading(r, t), age(t - r.ms)]) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.append(td);
+      }
+      fragment.append(tr);
+    }
+    body.replaceChildren(fragment);
+  } else
+    body.innerHTML = '<tr><td colspan="3" class="empty">Waiting for measurements</td></tr>';
+  const key = [
+    mode, session.generation, session.samples.length, session.last?.seq, $('scrub').value,
+    $('series').value
+  ].join('/');
+  if (force || key !== lastDraw) {
+    let points = session.samples, end = Number($('scrub').value);
+    if (mode !== 'replay') {
+      points = snap ? [...points, snap] : points;
+      end = points.length - 1;
+    }
+    drawCharts(points, end, $('series').value, $('history'), $('track'));
+    lastDraw = key;
+  }
+}
+function handleLine(line) {
+  const payload = unframe(line);
+  if (!payload) {
+    if (line.trim())
+      session.bad++;
+    return;
+  }
+  if (/^G1,(\d+,){5}-?\d+$/.test(payload))
+    bridge = payload.split(',').slice(1).map(Number);
+  if (payload.startsWith('D1,')) {
+    const r = parseRow(payload.slice(3));
+    if (r) {
+      const generation = session.generation;
+      const previous = session.last;
+      session.add(r);
+      lastRx = performance.now();
+      // Retransmissions and older interleaved samples do not advance the recorder clock.
+      if (generation !== session.generation || !previous || session.last.ms > previous.ms)
+        lastAdvance = lastRx;
+      if (generation !== session.generation) {
+        hilOwned = 0; hilSeen = false; hilReportAt = null;
+        recovered = false;
+        stopAck();
+        message('Recorder restarted.');
+      }
+      if (r.kind === 'hil_status' && session.latest.hil_status === r) {
+        if (hilOwned && r.v.session === hilOwned) {
+          hilReportAt = lastRx;
+          hilSeen = true;
+          if (!r.v.enabled) hilOwned = 0;
+        } else if (hilSeen) hilOwned = 0;
+      }
+    } else
+      session.bad++;
+  }
+  if (payload.startsWith('A1,')) {
+    const parts = payload.split(',');
+    if (ack && parts.length === 3 && Number(parts[1]) === ack.id) {
+      message(ack.command === 'PING' && parts[2] === 'OK' ?
+          'Radio round trip confirmed' : ack.command + ' · ' + parts[2]);
+      if (ack.command === 'RECOVER' && parts[2] === 'OK')
+        recovered = true;
+      if (ack.command === 'HIL_START' && parts[2] !== 'QUEUED') hilOwned = 0;
+      stopAck();
+      render();
+    }
+  }
+}
+async function closePort() {
+  if (disconnecting)
+    return;
+  disconnecting = true;
+  hilOwned = 0;
+  const closing = port;
+  try {
+    if (reader)
+      await reader.cancel();
+  } catch {
+  }
+  // The read loop releases its lock on cancellation before the port can close.
+  if (readLoop)
+    await readLoop;
+  if (writer) {
+    writer.releaseLock();
+    writer = null;
+  }
+  if (closing)
+    try {
+      await closing.close();
+    } catch {
+    }
+  port = null;
+  disconnecting = false;
+  mode = 'idle';
+  stopAck();
+  $('source').textContent = 'USB disconnected.';
+  message('Connect a live recorder to send commands.');
+  render(true);
+}
+let readLoop = null;
+async function listen(active) {
+  const input = active.readable.getReader();
+  reader = input;
+  let partial = '', discard = false;
+  try {
+    while (true) {
+      const {done, value} = await input.read();
+      if (done)
+        break;
+      for (const byte of value) {
+        if (byte === 64) {
+          partial = '@';
+          discard = false;
+          continue;
+        }
+        if (byte === 10) {
+          if (!discard)
+            handleLine(partial);
+          partial = '';
+          discard = false;
+          continue;
+        }
+        if (!discard && partial.length < 640)
+          partial += String.fromCharCode(byte);
+        else if (!discard) {
+          discard = true;
+          session.bad++;
+        }
+      }
+    }
+  } catch (e) {
+    if (!disconnecting)
+      notice('USB connection ended. ' + e.message);
+  } finally {
+    input.releaseLock();
+    reader = null;
+  }
+  if (!disconnecting)
+    setTimeout(() => closePort(), 0);
+}
+$('connect').onclick = async () => {
+  if (port) {
+    await closePort();
+    return;
+  }
+  if (!navigator.serial) {
+    notice('Live USB requires a browser with Web Serial support, such as desktop Chrome or Edge.');
+    return;
+  }
+  $('connect').disabled = true;
+  try {
+    const chosen = await navigator.serial.requestPort();
+    await chosen.open({baudRate: 115200});
+    port = chosen;
+    loadToken++;
+    resetSession();
+    mode = 'live';
+    writer = port.writable.getWriter();
+    notice('');
+    $('source').textContent = 'Live USB · Atlas recorder or paired ground bridge';
+    message('Waiting for recorder telemetry.');
+    readLoop = listen(port);
+    render(true);
+  } catch (e) {
+    if (e.name !== 'NotFoundError')
+      notice(e.message);
+    if (port)
+      await closePort();
+  } finally {
+    $('connect').disabled = false;
+  }
+};
+$('file').onchange = async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file)
+    return;
+  if (port)
+    await closePort();
+  const token = ++loadToken;
+  resetSession();
+  mode = 'loading';
+  const loaded = new Session();
+  let review = new AscentReview();
+  $('source').textContent = file.name;
+  notice('');
+  render(true);
+  try {
+    const input = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+    let partial = '', first = true, estimateColumns = null;
+    function row(line) {
+      if (first) {
+        first = false;
+        if (line.trim() !== header) {
+          estimateColumns = estimateHeader(line);
+          if (!estimateColumns)
+            throw Error('Choose an Atlas recorder or reconstruction CSV.');
+        }
+        return;
+      }
+      const r = estimateColumns ? parseEstimate(line, estimateColumns) : parseRow(line);
+      if (r) {
+        const generation = loaded.generation;
+        loaded.add(r);
+        if (generation !== loaded.generation) review = new AscentReview();
+        review.add(r);
+      } else if (line.trim())
+        loaded.bad++;
+    }
+    try {
+      while (true) {
+        const {value, done} = await input.read();
+        if (token !== loadToken) {
+          await input.cancel();
+          return;
+        }
+        if (done)
+          break;
+        const lines = (partial + value).split('\n');
+        partial = lines.pop();
+        if (partial.length > 3072)
+          throw Error('CSV contains an oversized record.');
+        for (const line of lines) row(line);
+      }
+      if (partial.trim())
+        loaded.bad++;
+    } finally {
+      input.releaseLock();
+    }
+    if (!loaded.records)
+      throw Error('This CSV contains no complete measurement records.');
+    loaded.close();
+    loaded.ascentReview = review.finish();
+    if (estimateColumns)
+      $('series').value = 'filtered';
+    else if ($('series').value === 'filtered')
+      $('series').value = 'relative';
+    session = loaded;
+    mode = 'replay';
+    $('scrub').max = String(loaded.samples.length - 1);
+    $('scrub').value = $('scrub').max;
+    message('Commands are available during a live connection.');
+  } catch (err) {
+    if (token !== loadToken)
+      return;
+    mode = 'idle';
+    notice(err.message);
+  }
+  render(true);
+};
+async function send(btn) {
+  const emergency = ['PYRO_DISARM', 'HIL_STOP'].includes(btn.dataset.cmd);
+  if (!writer || btn.disabled || (ack && !emergency))
+    return;
+  if (emergency) stopAck();
+  let command = btn.dataset.cmd, parts = [command];
+  const number = (id, min, max, scale = 1) => {
+    const f = $(id), v = Number(f.value);
+    if (!f.reportValidity() || !f.value.trim() || !Number.isFinite(v) || v < min || v > max) throw Error('Check ' + id.replaceAll('-', ' '));
+    return Math.round(v * scale);
+  };
+  try {
+    if (command === 'HIL_START') {
+      parts.push(number('hil-speed',0,320,1000), number('hil-altitude',0,2200,1000), number('hil-limit',0.1,30,1000));
+      for (const n of [3,4,5,6]) {
+        const direction = number('hil-dir'+n,-1,1);
+        if (Math.abs(direction) !== 1) throw Error('Choose the measured positive-roll direction for PWM' + n);
+        parts.push(direction);
+      }
+    }
+    if (command === 'HIL_SET') parts.push(hilOwned, number('hil-speed',0,320,1000), number('hil-altitude',0,2200,1000));
+    if (command === 'HIL_REF') parts.push(hilOwned);
+    if (command === 'SERVO') parts.push(number('servo-channel',3,6), number('servo-angle',-30,30,1000), number('servo-duration',1,2000));
+    if (command === 'INITIAL') for (const prefix of ['p','v']) for (const axis of ['n','e','d'])
+      parts.push(number('initial-' + prefix + axis, prefix === 'p' ? -100000 : -500, prefix === 'p' ? 100000 : 500, 1000));
+    if (command === 'PYRO_CFG') {
+      const n = btn.dataset.channel;
+      parts.push(Number(n), number('pyro-mode-' + n,0,3), number('pyro-alt-' + n,0,2200,1000));
+    }
+    if (command === 'PYRO_FIRE') parts.push(Number(btn.dataset.channel));
+  } catch (e) { message(e.message); return; }
+  if (command === 'CAM') parts.push($('camera-action').value);
+  if (command === 'TIME')
+    parts.push(Date.now());
+  for (const id of command === 'REF' ? ['reference'] :
+          command === 'BEEP'         ? ['hz', 'duration'] :
+                                       []) {
+    const field = $(id);
+    if (!field.reportValidity() || !Number.isSafeInteger(field.valueAsNumber))
+      return;
+    parts.push(field.value);
+  }
+  const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
+  if (command === 'HIL_START') { hilOwned = id; hilStartedAt = performance.now(); hilSeen = false; hilLastPing = 0; }
+  if (command === 'HIL_STOP') hilOwned = 0;
+  const value = new TextEncoder().encode(frame(['C1', id, ...parts].join(',')));
+  ack = {
+    id,
+    command,
+    timer: setTimeout(
+        () => {
+          if (command === 'HIL_START') hilOwned = 0;
+          message(command + ' · acknowledgement timed out');
+          stopAck();
+          render();
+        },
+        3500)
+  };
+  if (command === 'PAD' || command === 'RECOVER') {
+    ack.retry = setTimeout(() => {
+      if (ack?.id === id && writer) writer.write(value).catch(() => {});
+    }, 1500);
+  }
+  message(command + ' · awaiting acknowledgement');
+  render();
+  try {
+    await writer.write(value);
+  } catch (err) {
+    if (command === 'HIL_START') hilOwned = 0;
+    message(err.message);
+    stopAck();
+    render();
+  }
+}
+for (const btn of document.querySelectorAll('[data-cmd]')) btn.onclick = () => send(btn);
+for (const name of ['flight','questions']) $('tab-' + name).onclick = () => {
+  for (const page of ['flight','questions']) {
+    $('page-' + page).hidden = page !== name;
+    $('tab-' + page).setAttribute('aria-pressed', String(page === name));
+  }
+  render(true);
+};
+$('scrub').oninput = () => render(true);
+$('series').onchange = () => render(true);
+window.addEventListener('resize', () => render(true));
+setInterval(() => render(), 500);
+render(true);

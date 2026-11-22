@@ -1,0 +1,13 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {"name":"host","generator":"MinGW Makefiles","binaryDir":"${sourceDir}/build/windows/host","cacheVariables":{"CMAKE_BUILD_TYPE":"Debug"}},
+    {"name":"arm","hidden":true,"generator":"MinGW Makefiles","binaryDir":"${sourceDir}/build/windows/${presetName}","toolchainFile":"${sourceDir}/Core/arm.cmake","cacheVariables":{"CMAKE_BUILD_TYPE":"Release"}},
+    {"name":"recorder","inherits":"arm","cacheVariables":{"ATLAS_ROLE":"recorder"}},
+    {"name":"ground","inherits":"arm","cacheVariables":{"ATLAS_ROLE":"ground"}}
+  ],
+  "buildPresets": [
+    {"name":"host","configurePreset":"host"},{"name":"recorder","configurePreset":"recorder"},{"name":"ground","configurePreset":"ground"}
+  ],
+  "testPresets": [{"name":"host","configurePreset":"host","output":{"outputOnFailure":true}}]
+}

@@ -1,0 +1,297 @@
+#include "link.h"
+#include "recorder.h"
+#include "serial.h"
+#include "frame.h"
+#include "commands.h"
+#include "radio_status.h"
+#include "bridge.h"
+#include "storage.h"
+#include "camera.h"
+#include "onboard.h"
+#include "roll_flight.h"
+#include "pyro_service.h"
+#include "hil.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct {
+    char lines[6][LINE_CAPACITY];
+    unsigned n, first;
+} Outbox;
+typedef struct {
+    uint32_t id;
+    char request[112], answer[72];
+} Reply;
+static Outbox outbox[2];
+static FrameReader input[2];
+static ModemStatusReader modem;
+static Reply remembered[2][8];
+static unsigned next_reply[2], cursor[2];
+static uint32_t last_sent[2][KIND_COUNT], last_at[2][KIND_COUNT], lost_tx[2];
+static char encoded[LINE_CAPACITY], data[LINE_CAPACITY];
+static unsigned index_for(Port p) {
+    return p == PORT_USB ? 1 : 0;
+}
+bool queue_frame(Port p, const char *payload) {
+    unsigned i = index_for(p);
+    Outbox *q = &outbox[i];
+    if (q->n == 6) {
+        lost_tx[i]++;
+        return false;
+    }
+    char *dst = q->lines[(q->first + q->n) % 6];
+    if (!frame_encode(payload, dst, LINE_CAPACITY)) {
+        return false;
+    }
+    q->n++;
+    return true;
+}
+static void drain(Port p) {
+    Outbox *q = &outbox[index_for(p)];
+    if (!q->n) {
+        return;
+    }
+    char *s = q->lines[q->first];
+    if (serial_write(p, (uint8_t *)s, strlen(s))) {
+        q->first = (q->first + 1) % 6;
+        q->n--;
+    }
+}
+static const char *apply(const Command *c, Port p) {
+    Phase phase = current_phase();
+    if ((c->action == CMD_PAD || c->action == CMD_RECOVER || c->action == CMD_PING) && p != PORT_RADIO) {
+        return "RADIO_ONLY";
+    }
+    if (c->action == CMD_RECOVER) {
+        return mark_recovered() ? "OK" : "STATE";
+    }
+    if (c->action==CMD_PYRO_DISARM) return pyro_command(PYRO_CMD_DISARM,0,0,0);
+    if (c->action>=CMD_HIL_START && c->action<=CMD_HIL_STOP)
+        return hil_request((HilOperation)(c->action-CMD_HIL_START),c->id,(uint32_t)c->value,c->args,index_for(p));
+    if (hil_enabled() && c->action!=CMD_TIME && c->action!=CMD_PING &&
+        c->action!=CMD_BEEP && c->action!=CMD_CAMERA) return "HIL_ACTIVE";
+    if (c->action==CMD_SERVO && (phase==CALIBRATION || phase==LANDED))
+        return flight_servo_request((unsigned)c->value,c->args[0],c->duration) ? "QUEUED" : "STATE";
+    if (phase != CALIBRATION && !(c->action == CMD_TIME && phase == ON_PAD)) {
+        return "STATE";
+    }
+    switch (c->action) {
+    case CMD_PING:
+        return "OK";
+    case CMD_TIME:
+        set_objective_time(c->value, p == PORT_USB ? 1 : 2, c->id);
+        return "OK";
+    case CMD_PAD:
+        return mark_pad() ? "OK" : "NOT_READY";
+    case CMD_REFERENCE:
+    case CMD_ZERO:
+        if (!set_reference((int32_t)c->value)) return "NO_PRESSURE";
+        if (c->action==CMD_ZERO) { const int32_t zero[6]={0}; estimator_initial_state(zero); request_sensor_setup(); }
+        return "OK";
+    case CMD_INITIAL:
+        return estimator_initial_state(c->args) ? "OK" : "RANGE";
+    case CMD_PYRO_CONFIG:
+        return pyro_command(PYRO_CMD_CONFIG,(unsigned)c->value-1,(unsigned)c->args[0],c->args[1]);
+    case CMD_PYRO_ARM: return pyro_command(PYRO_CMD_ARM,0,0,0);
+    case CMD_PYRO_FIRE: return pyro_command(PYRO_CMD_FIRE,(unsigned)c->value-1,0,0);
+    case CMD_SETUP:
+        request_sensor_setup();
+        return "QUEUED";
+    case CMD_BEEP:
+        buzzer_request((unsigned)c->value, c->duration);
+        return "QUEUED";
+    case CMD_CAMERA:
+        return camera_request((CameraRequest)c->value);
+    default:
+        return "STATE";
+    }
+}
+static void vehicle_command(Port p, const char *payload) {
+    static uint32_t recovery_id;
+    Command c;
+    if (!command_parse(payload, &c) || strlen(payload) >= sizeof remembered[0][0].request) {
+        return;
+    }
+    unsigned i = index_for(p);
+    if (current_phase() == RECOVERED &&
+        c.action!=CMD_PYRO_DISARM && c.action!=CMD_HIL_STOP &&
+        !(p == PORT_RADIO && c.action == CMD_RECOVER && c.id == recovery_id)) return;
+    for (unsigned j = 0; j < 8; j++) {
+        Reply *r = &remembered[i][j];
+        if (r->id != c.id) {
+            continue;
+        }
+        if (!strcmp(payload, r->request)) {
+            queue_frame(p, r->answer);
+        } else {
+            char err[48];
+            snprintf(err, sizeof err, "A1,%" PRIu32 ",ID_CONFLICT", c.id);
+            queue_frame(p, err);
+        }
+        return;
+    }
+    Reply *r = &remembered[i][next_reply[i]++ % 8];
+    r->id = c.id;
+    strcpy(r->request, payload);
+    const char *result = apply(&c, p);
+    snprintf(r->answer, sizeof r->answer, "A1,%" PRIu32 ",%s", c.id, result);
+    if (c.action == CMD_RECOVER && current_phase() == RECOVERED) {
+        /* Prioritize recovery and purge queued traffic on both recorder ports. */
+        outbox[0].n = outbox[1].n = 0;
+        recovery_id = c.id;
+    }
+    queue_frame(p, r->answer);
+}
+static bool airborne(Phase phase) {
+    return phase == ASCENT || phase == BOOST || phase == COAST || phase == APOGEE || phase == DESCENT;
+}
+static unsigned interval(Phase phase, Kind k) {
+    if (k==HIL_STATUS && phase==CALIBRATION) return 200;
+    if (phase == RECOVERED) {
+        return 0;
+    }
+    if (k == GNSS) {
+        return phase == LANDED ? 2000 : 200;
+    }
+    if (k == PHASE_CHANGE || k == APOGEE_REPORT || k == FLIGHT_STATUS) {
+        return 1;
+    }
+    if (phase == LANDED) {
+        if (k == SD_STATUS) return 1;
+        return k == LAST_LOCATION ? 2000 : 0;
+    }
+    if (airborne(phase)) {
+        if (k==PYRO_STATUS || (k>=PYRO_CHANNEL_1 && k<=PYRO_CHANNEL_5)) return 500;
+        return k == ESTIMATED_MOTION ? 200 : k == PRESSURE ? 500 : 0;
+    }
+    if (phase == ON_PAD) {
+        if (k==PYRO_STATUS || (k>=PYRO_CHANNEL_1 && k<=PYRO_CHANNEL_5)) return 500;
+        if (k==ESTIMATED_MOTION || k==ESTIMATED_POLAR || k==ESTIMATED_ANGULAR || k==ESTIMATOR_STATUS) return 250;
+        return k == PRESSURE || k == IMU || k == RAILS || k == CONTINUITY || k == HEALTH ||
+                       k == SD_STATUS || k == CAMERA_STATUS ? 400 : 0;
+    }
+    return k == PRESSURE_PROM || k == BOOT || k == CLOCK_SYNC ? 1 : 160;
+}
+static void send_sample(Port p, uint32_t now) {
+    unsigned ch = index_for(p);
+    if (outbox[ch].n || !serial_writable(p)) {
+        return;
+    }
+    Phase phase = current_phase();
+    const Kind priority[]={HIL_STATUS,ROLL_CONTROL,SERVO_OUTPUT};
+    unsigned urgent=hil_enabled() ? 3u : 1u;
+    for (unsigned n = 0; n < KIND_COUNT+urgent; n++) {
+        Kind k=n<urgent ? priority[n] : (Kind)((cursor[ch]+n-urgent)%KIND_COUNT);
+        unsigned period = interval(phase, k);
+        if (urgent==3 && k!=HIL_STATUS && k!=ROLL_CONTROL && k!=SERVO_OUTPUT && period>1) period=1000;
+        if (urgent==3 && (k==ROLL_CONTROL || k==SERVO_OUTPUT)) period=200;
+        if (!period || now - last_at[ch][k] < period) {
+            continue;
+        }
+        Record r;
+        if (!read_latest(k, &r) || r.sequence == last_sent[ch][k]) {
+            continue;
+        }
+        /* A phase change must not cause pre-transition fixes to look current. */
+        if (r.phase != phase && k != BOOT && k != APOGEE_REPORT) {
+            continue;
+        }
+        if (k == GNSS && phase != CALIBRATION && phase != ON_PAD) {
+            const uint8_t *pvt = r.pvt;
+            r.kind = phase == LANDED ? LOCATION : NAV_TRACK;
+            r.value[0] = pvt[20];
+            r.value[1] = gnss_fix_3d(pvt);
+            r.value[2] = pvt[23];
+            const unsigned offset[] = {28, 24, 36, 48, 52, 56};
+            for (unsigned j = 0; j < 6; j++) {
+                r.value[3 + j] = (int32_t)read_u32le(pvt + offset[j]);
+            }
+        } else if (k == PRESSURE && airborne(phase)) {
+            r.kind = HEIGHT;
+            r.value[0] = r.value[5];
+            r.value[1] = r.value[6];
+        }
+        memcpy(data, "D1,", 3);
+        if (!record_csv(&r, data + 3, sizeof data - 3)) {
+            continue;
+        }
+        size_t size = frame_encode(data, encoded, sizeof encoded);
+        if (size && serial_write(p, (uint8_t *)encoded, size)) {
+            cursor[ch] = (k + 1) % KIND_COUNT;
+            last_at[ch][k] = now;
+            last_sent[ch][k] = r.sequence;
+        }
+        break;
+    }
+}
+static void receive(Port p, uint32_t now) {
+    unsigned i = index_for(p);
+    uint8_t b;
+    static uint32_t last_modem_byte;
+    if (p == PORT_RADIO && now - last_modem_byte > 150) {
+        modem.used = 0;
+    }
+    for (unsigned n = 0; n < 512 && serial_pop(p, &b); n++) {
+        if (p == PORT_RADIO) {
+            int32_t metrics[7];
+            bool ready;
+            if (modem_byte(&modem, b, &ready, metrics)) {
+                last_modem_byte = now;
+                if (ready) {
+                    Record r = {.kind = RADIO_METRICS};
+                    memcpy(r.value, metrics, sizeof metrics);
+                    publish(&r);
+                }
+                continue;
+            }
+        }
+        const char *payload = frame_read(&input[i], b);
+        if (!payload) {
+            continue;
+        }
+        if (ATLAS_GROUND) {
+            bridge_frame(p, payload);
+        } else {
+            vehicle_command(p, payload);
+        }
+    }
+}
+void transport_health(Record *r) {
+    r->value[3] = (int32_t)serial_drops(PORT_GNSS);
+    r->value[4] = (int32_t)serial_drops(PORT_RADIO);
+    r->value[5] = (int32_t)serial_drops(PORT_USB);
+    r->value[6] = (int32_t)(input[0].errors + input[1].errors);
+    r->value[7] = (int32_t)lost_tx[0];
+    r->value[11] = (int32_t)lost_tx[1];
+}
+void link_poll(uint32_t now) {
+    static uint32_t last_bridge = 0;
+    serial_rearm();
+    receive(PORT_RADIO, now);
+    receive(PORT_USB, now);
+    if (!ATLAS_GROUND) camera_poll(now);
+    drain(PORT_RADIO);
+    drain(PORT_USB);
+    if (!ATLAS_GROUND) {
+        send_sample(PORT_RADIO, now);
+        send_sample(PORT_USB, now);
+        return;
+    }
+    if (now - last_bridge >= 1000 && !outbox[1].n) {
+        last_bridge = now;
+        Record metrics;
+        int32_t rssi = -1;
+        if (read_latest(RADIO_METRICS, &metrics) && uptime_ms() - metrics.uptime_ms < 5000) {
+            rssi = metrics.value[0];
+        }
+        snprintf(data, sizeof data,
+                 "G1,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%d,%" PRId32,
+                 bridge_rx_frames(), input[0].errors, lost_tx[1], ground_log_drops(),
+                 sd_is_open(), rssi);
+        size_t bytes = frame_encode(data, encoded, sizeof encoded);
+        if (bytes) {
+            serial_write(PORT_USB, (uint8_t *)encoded, bytes);
+        }
+    }
+}

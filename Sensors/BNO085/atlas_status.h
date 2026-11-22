@@ -1,0 +1,20 @@
+/* BNO085 transport status values retained in device diagnostics. */
+#pragma once
+
+typedef enum
+{
+    ATLAS_OK = 0,
+    ATLAS_ERROR_NULL,
+    ATLAS_ERROR_ARGUMENT,
+    ATLAS_ERROR_BUSY,
+    ATLAS_ERROR_NOT_READY,
+    ATLAS_ERROR_TIMEOUT,
+    ATLAS_ERROR_IO,
+    ATLAS_ERROR_IDENTITY,
+    ATLAS_ERROR_CRC,
+    ATLAS_ERROR_PROTOCOL,
+    ATLAS_ERROR_NACK,
+    ATLAS_ERROR_OVERFLOW,
+    ATLAS_ERROR_UNSUPPORTED,
+    ATLAS_ERROR_STATE
+} AtlasStatus;
