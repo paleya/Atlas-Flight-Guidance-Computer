@@ -33,6 +33,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "fault.h"
+#include "runtime.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -86,7 +87,11 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  /* Cover oscillator/regulator waits and peripheral initialization as well as
+     the RTOS. Starting IWDG forces LSI on independently of the HSE/PLL. */
+  MX_IWDG1_Init();
+  app_set_reset_flags(RCC->RSR);
+  __HAL_RCC_CLEAR_RESET_FLAGS();
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -111,18 +116,18 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART3_UART_Init();
   MX_ADC3_Init();
-  MX_IWDG1_Init();
   MX_RTC_Init();
   /* USER CODE BEGIN 2 */
 
   /* USER CODE END 2 */
 
   /* Init scheduler */
-  osKernelInitialize();  /* Call init function for freertos objects (in cmsis_os2.c) */
+  if (osKernelInitialize() != osOK) Error_Handler();
   MX_FREERTOS_Init();
 
   /* Start scheduler */
   osKernelStart();
+  Error_Handler(); /* A failed scheduler start must take the fatal shutdown path. */
 
   /* We should never get here as control is now taken by the scheduler */
 

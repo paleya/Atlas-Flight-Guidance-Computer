@@ -52,7 +52,12 @@ void pyro_service_poll(void) {
         PyroInput next={.now_ms=HAL_GetTick(),.phase=current_phase(),.hardware_busy=pyro_hw_busy(),.hardware_fault=pyro_hw_fault()};
         Record r;
         next.apogee_seen=read_latest(APOGEE_REPORT,&r);
-        if (read_latest(PRESSURE,&r) && r.value[6] && uptime_ms()-r.uptime_ms<=200u) {
+        /* Numeric pressure plausibility is not aerodynamic/static-port trust.
+         * Only a fresh, qualified filtered height may establish the above-
+         * threshold latch or a descending-altitude crossing. */
+        uint64_t now=uptime_ms();
+        if (read_latest(PRESSURE,&r) && r.value[6] && r.value[8] &&
+            r.uptime_ms<=now && now-r.uptime_ms<=200u) {
             next.altitude_mm=r.value[7]; next.altitude_valid=true;
         }
         taskENTER_CRITICAL();

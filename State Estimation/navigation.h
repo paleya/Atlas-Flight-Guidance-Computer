@@ -6,9 +6,13 @@ typedef struct {
     EskfState x;
     float p[ESKF_N][ESKF_N];
     bool high_g;
+    BaroGuard baro_guard;
 } NavEstimate;
 typedef struct {
     bool magnetic;
+    /* Acquisition-time physical qualification survives any trajectory replay.
+     * Statistical NIS rejection remains eligible for later re-evaluation. */
+    bool pressure_trusted;
     float value[3]; /* raw Body uT, or pressure in value[0] */
 } NavObservation;
 typedef struct {
@@ -34,6 +38,9 @@ bool nav_init(Navigation *nav, const EskfConfig *config);
 EskfResult nav_start(Navigation *nav, uint32_t time_us);
 EskfResult nav_predict(Navigation *nav, uint32_t time_us, const EskfImu *imu);
 EskfResult nav_baro(Navigation *nav, float pressure_pa);
+/* Acquisition quality must include observer speed/pressure qualification.
+ * False is a permanent exclusion for this sample, including all GNSS replay. */
+EskfResult nav_baro_qualified(Navigation *nav, float pressure_pa, bool trusted);
 EskfResult nav_mag(Navigation *nav, const float raw_body_ut[3]);
 /* All APIs have one owner. Add current baro/mag observations before starting or
  * advancing replay. GNSS epochs must increase; duplicate/out-of-order fixes fail.
@@ -52,12 +59,18 @@ typedef struct {
     float sin_lat, cos_lat, prime_vertical_m, height_m;
     bool valid;
 } NavOrigin;
-typedef struct { uint32_t pps_us, itow_ms; bool valid; } NavTime;
+typedef struct {
+    uint32_t pps_us, itow_ms;
+    uint32_t candidate_pps_us, candidate_itow_ms;
+    bool valid, candidate;
+} NavTime;
 bool nav_origin_set(NavOrigin *origin, const uint8_t pvt[92]);
 bool nav_pvt_measurement(const NavOrigin *origin, const uint8_t pvt[92],
                          float p[3], float v[3], float variance[6]);
 /* Associate a fully resolved whole-second PVT with a recent PPS hardware capture.
- * Subsequent 10-25 Hz PVT epochs use iTOW offsets, including GPS week rollover. */
+ * Subsequent 10-25 Hz PVT epochs use iTOW offsets, including GPS week rollover.
+ * After a long outage/drift mismatch, two coherent forward whole-second
+ * anchors are required before replacing the old timing reference. */
 bool nav_time_anchor(NavTime *clock, const uint8_t pvt[92], uint32_t pps_us, uint32_t now_us);
 bool nav_time_epoch(const NavTime *clock, uint32_t itow_ms, uint32_t now_us, uint32_t *epoch_us);
 /* Rev 0.1 chip mounting -> requested X-nose frame; raw log axes stay unchanged. */

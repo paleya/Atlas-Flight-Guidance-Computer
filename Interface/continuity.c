@@ -1,5 +1,12 @@
 #include "continuity.h"
 void continuity_update(Continuity *c,uint32_t now,int32_t supply,const int32_t drain[5],bool quiet) {
+    /* Re-reading one ADC epoch is not another independent qualification vote.
+     * A backwards timestamp also invalidates the existing qualification. */
+    if (c->started && now==c->last_ms) {
+        c->supply_present=false; c->supply_count=0;
+        for (unsigned i=0;i<5;i++) { c->count[i]=0; c->state[i]=CONT_UNKNOWN; }
+        return;
+    }
     if (c->started && now-c->last_ms>150) { for (unsigned i=0;i<5;i++) c->count[i]=0; c->supply_count=0; }
     c->started=true; c->last_ms=now;
     bool power=supply>=10000 && supply<=18000;

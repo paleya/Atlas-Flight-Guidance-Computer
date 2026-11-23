@@ -100,6 +100,7 @@ int main(void) {
     /* STOP before motion consumes START still releases the deployment interlock. */
     CHECK(!strcmp(hil_request(HIL_START,110,200000,args,0),"QUEUED"));
     CHECK(!strcmp(hil_request(HIL_STOP,111,0,NULL,1),"OK")); advance(1); CHECK(!pyro_blocked && !hil_enabled());
+    CHECK(!strcmp(hil_request(HIL_START,100,200000,args,0),"RANGE")); /* Earlier sessions also remain tombstoned. */
     tick=UINT32_MAX-500u;
     CHECK(!strcmp(hil_request(HIL_START,120,200000,args,0),"QUEUED")); advance(1); pose(0); advance(3);
     tick+=1000; advance(1); CHECK(hil_enabled());
@@ -111,6 +112,14 @@ int main(void) {
     phase=ON_PAD; advance(1); CHECK(!hil_enabled() && status.value[11]==HIL_STOP_PHASE); neutral();
     CHECK(!strcmp(hil_request(HIL_START,131,200000,args,0),"STATE"));
     phase=COAST; advance(2); neutral(); /* Normal flight still requires measured servo signs. */
+    phase=CALIBRATION;
+    for (unsigned i=0;i<28;i++) {
+        CHECK(!strcmp(hil_request(HIL_START,1000+i,200000,args,0),"QUEUED"));
+        CHECK(!strcmp(hil_request(HIL_STOP,2000+i,0,NULL,0),"OK")); advance(1);
+    }
+    CHECK(!strcmp(hil_request(HIL_START,3000,200000,args,0),"HIL_SESSION_LIMIT"));
+    CHECK(!strcmp(hil_request(HIL_START,100,200000,args,0),"RANGE"));
+    CHECK(!hil_enabled() && !pyro_blocked); neutral();
     CHECK(!locks);
     puts("HIL live feedback, symmetry, scenario scaling, reference, lease/wrap, phase/fault and isolation checks passed");
 }

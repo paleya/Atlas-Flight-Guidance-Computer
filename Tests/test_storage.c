@@ -2,9 +2,13 @@
 #include "journal.h"
 #include "memory_card.h"
 #include "record.h"
+#include "diskio.h"
+#include "storage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+_Static_assert(sizeof(LONG) == 4 && sizeof(DWORD) == 4, "FatFs needs 32-bit disk fields");
+
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -71,8 +75,156 @@ static void size_rollover(void) {
     CHECK(f_mount(NULL, "0:", 0) == FR_OK);
 }
 void test_lifecycle(void);
+void test_outage_status(void);
+void test_runtime_resilience(void);
+static void occupied_names(void) {
+    test_card_format();
+    Journal journal = {0};
+    CHECK(journal_open(&journal, false) == JOURNAL_READY);
+    CHECK(journal_append(&journal, "7,3,,calibration,boot,schema=1 role=0"));
+    CHECK(journal_sync(&journal) == JOURNAL_FLUSHED && journal_close(&journal));
+    CHECK(f_mkdir("0:A0000001.CSV") == FR_OK);
+    DWORD root_sector = journal.volume.dirbase;
+    journal_detach(&journal);
+
+    /* Set the first root entry read-only, as a laptop can do between boots. */
+    BYTE sector[512];
+    CHECK(disk_read(0, sector, root_sector, 1) == RES_OK);
+    CHECK(!memcmp(sector, "A0000000CSV", 11));
+    sector[11] |= AM_RDO;
+    CHECK(disk_write(0, sector, root_sector, 1) == RES_OK);
+    Journal reboot = {0};
+    CHECK(journal_open(&reboot, false) == JOURNAL_READY && reboot.file_number == 2);
+    CHECK(journal_close(&reboot));
+    FILINFO info;
+    CHECK(f_stat("0:A0000000.CSV", &info) == FR_OK && (info.fattrib & AM_RDO));
+    CHECK(f_stat("0:A0000001.CSV", &info) == FR_OK && (info.fattrib & AM_DIR));
+    contains("0:A0000000.CSV", "7,3,,calibration,boot,schema=1 role=0");
+    journal_detach(&reboot);
+}
+
+static void full_directory(void) {
+    test_card_format();
+    FATFS volume;
+    CHECK(f_mount(&volume, "0:", 1) == FR_OK);
+    for (unsigned i = 0; i < volume.n_rootdir; i++) {
+        char path[16];
+        FIL file;
+        snprintf(path, sizeof path, "0:X%07u.CSV", i);
+        CHECK(f_open(&file, path, FA_WRITE | FA_CREATE_NEW) == FR_OK);
+        CHECK(f_close(&file) == FR_OK);
+    }
+    CHECK(f_mount(NULL, "0:", 0) == FR_OK);
+    Journal journal = {0};
+    CHECK(journal_open(&journal, true) == JOURNAL_IO_ERROR);
+    CHECK(!journal.opened && journal.next_file == 0);
+    journal_detach(&journal);
+    test_card_format();
+    CHECK(journal_open(&journal, true) == JOURNAL_READY && journal.file_number == 0);
+    CHECK(journal_close(&journal));
+    journal_detach(&journal);
+}
+
+static void write_failures(void) {
+    /* Fail each driver write in turn until one full real FatFs sync succeeds. */
+    for (int budget = 0; budget < 100; budget++) {
+        test_card_format();
+        Journal journal = {0};
+        CHECK(journal_open(&journal, false) == JOURNAL_READY);
+        for (unsigned i = 1; i <= 50; i++) {
+            char line[100];
+            make_row(line, sizeof line, i);
+            CHECK(journal_append(&journal, line));
+        }
+        size_t bytes = journal.used;
+        test_card_writes_before_failure = budget;
+        JournalFlush result = journal_sync(&journal);
+        test_card_writes_before_failure = -1;
+        if (result == JOURNAL_FLUSHED) {
+            CHECK(budget > 0 && journal.synced_rows == 50);
+            CHECK(journal_close(&journal));
+            check_segment("0:A0000000.CSV", 1, 50);
+            journal_detach(&journal);
+            return;
+        }
+        CHECK(result == JOURNAL_WRITE_ERROR && journal.batch_rows == 50 && journal.used == bytes);
+        CHECK(journal.synced_rows == 0 && journal.synced_bytes == strlen(CSV_HEADER));
+        journal_detach(&journal);
+        CHECK(journal_open(&journal, false) == JOURNAL_READY && journal.file_number == 1);
+        CHECK(journal_sync(&journal) == JOURNAL_FLUSHED && journal_close(&journal));
+        check_segment("0:A0000001.CSV", 1, 50);
+        journal_detach(&journal);
+    }
+    CHECK(0);
+}
+
+static void interrupted_boots(void) {
+    /* Model reset after each completed sector operation. This deliberately loses
+       RAM and never retries the old batch; real torn-sector/card-cache behavior
+       needs destructive testing on the selected card and power circuit. */
+    for (int budget = 0; budget < 100; budget++) {
+        test_card_format();
+        Journal before = {0};
+        CHECK(journal_open(&before, false) == JOURNAL_READY);
+        for (unsigned i = 1; i <= 20; i++) {
+            char line[100]; make_row(line, sizeof line, i);
+            CHECK(journal_append(&before, line));
+        }
+        CHECK(journal_sync(&before) == JOURNAL_FLUSHED);
+        for (unsigned i = 21; i <= 40; i++) {
+            char line[100]; make_row(line, sizeof line, i);
+            CHECK(journal_append(&before, line));
+        }
+        test_card_writes_before_failure = budget;
+        JournalFlush result = journal_sync(&before);
+        journal_detach(&before);
+        test_card_writes_before_failure = -1;
+        memset(&before, 0, sizeof before); /* Reset destroys all buffered state. */
+        Journal after = {0};
+        CHECK(journal_open(&after, false) == JOURNAL_READY && after.file_number == 1);
+        CHECK(journal_append(&after, "1,0,,calibration,boot,schema=1 role=0"));
+        CHECK(journal_sync(&after) == JOURNAL_FLUSHED && journal_close(&after));
+        FIL file; UINT got;
+        char actual[100], expected[100];
+        CHECK(f_open(&file, "0:A0000000.CSV", FA_READ) == FR_OK);
+        CHECK(f_read(&file, actual, strlen(CSV_HEADER), &got) == FR_OK && got == strlen(CSV_HEADER));
+        for (unsigned i = 1; i <= 20; i++) {
+            make_row(expected, sizeof expected, i); strcat(expected, "\r\n");
+            CHECK(f_read(&file, actual, strlen(expected), &got) == FR_OK);
+            CHECK(got == strlen(expected) && !memcmp(actual, expected, got));
+        }
+        CHECK(f_close(&file) == FR_OK);
+        journal_detach(&after);
+        if (result == JOURNAL_FLUSHED) { CHECK(budget > 0); return; }
+        CHECK(result == JOURNAL_WRITE_ERROR);
+    }
+    CHECK(0);
+}
+
+static void ground_mirror_rows(void) {
+    CHECK(ground_log_drops() == 0);
+    CHECK(!ground_log_row("one\rtwo") && !ground_log_row("one\ntwo"));
+    CHECK(!ground_log_row(""));
+    char oversized[LINE_CAPACITY + 1];
+    memset(oversized, 'x', sizeof oversized - 1);
+    oversized[sizeof oversized - 1] = 0;
+    CHECK(!ground_log_row(oversized) && ground_log_drops() == 4);
+    for (unsigned i = 0; i < 16; i++) {
+        CHECK(ground_log_row("1,3,,calibration,boot,schema=1 role=0"));
+    }
+    CHECK(!ground_log_row("2,4,,calibration,boot,schema=1 role=0") && ground_log_drops() == 5);
+}
+
 int main(int argc, char **argv) {
     test_card_format();
+    if (argc == 2 && !strcmp(argv[1], "runtime-resilience")) {
+        test_runtime_resilience();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "outage-status")) {
+        test_outage_status();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "lifecycle")) {
         test_lifecycle();
         return 0;
@@ -109,6 +261,11 @@ int main(int argc, char **argv) {
     contains("0:A0000000.CSV", "schema=1 role=0");
     journal_detach(&second);
     size_rollover();
-    puts("FatFs boot, confirmed rows, removal, sync recovery and size rollover passed.");
+    occupied_names();
+    full_directory();
+    write_failures();
+    interrupted_boots();
+    ground_mirror_rows();
+    puts("FatFs naming, full directory, confirmed rows, removal, write/sync recovery and rollover passed.");
     return 0;
 }

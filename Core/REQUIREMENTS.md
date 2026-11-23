@@ -45,12 +45,22 @@ symmetry, physical-output clamping, ownership, protocol/UI routing and deploymen
 interlocks including preempted-start exclusion. Hardware timing/response remains
 unmeasured. See the HIL sections of both startup guides.
 
-The observer processes valid pressure measurements, uses a three-sample median,
-and smooths vertical velocity, vertical acceleration, axial force and barometric
-height with a 150 ms first-order time constant. Gaps over 250 ms restart transition
-persistence. Invalid pressure resets its sample window. Motion evidence must be
-≤100 ms old; launch/apogee GNSS must be a valid 3D fix ≤1000 ms old. Independent
-evidence is ANDed; a single height spike or stale GNSS packet cannot advance a state.
+The observer processes pressure arrivals and continues from the 20 ms supervisor
+when pressure has been absent for over 200 ms. It uses a three-sample pressure
+median and smooths vertical velocity, vertical acceleration, axial force and
+qualified barometric height with a 150 ms first-order time constant. Gaps over
+250 ms restart transition persistence. Motion evidence must be ≤100 ms old;
+launch/apogee GNSS must be a valid 3D fix ≤300 ms old with positive accuracy
+estimates bounded by hAcc ≤5 m, vAcc ≤8 m and sAcc ≤1 m/s. Unique advancing
+receiver epochs, altitude/velocity consistency and descent persistence are checked.
+
+Pressure is excluded at full 3D estimated or fresh GNSS speed ≥220 m/s. Clearing
+requires speed ≤180 m/s continuously for one second, new median samples and,
+after an airborne exclusion, fresh GNSS-relative-height agreement. These provisional
+ground-speed thresholds are not a measured Mach limit. The ESKF, replay history,
+phase observer and recovery service all preserve pressure qualification. See
+[the apogee and pressure review](../Docs/Apogee-Pressure-Review.md) for timing,
+failure cases and physical validation limits.
 
 | Transition | Criteria |
 | --- | --- |
@@ -58,7 +68,7 @@ evidence is ANDed; a single height spike or stale GNSS packet cannot advance a s
 | Calibration → On-Pad | Radio command, three valid pressures and fresh pressure sample. On-Pad stationary alignment must complete before estimated-motion evidence is usable. |
 | On-Pad → Boost | Axial selected/bias-corrected specific force >2.5 g for ≥20 ms of consecutive valid native-rate samples (no processing gap >3 ms), retained for up to 1.5 s for slower sensors; GNSS MSL rise >2 m from the first On-Pad fix and GNSS vD <−1 m/s; median barometric AGL >3 m; smoothed ESKF vD <−3 m/s; body nose has NED Down projection <−0.25. Combined evidence held ≥40 ms. |
 | Boost → Coast | Smoothed axial specific force <g, NED aD >1 m/s², vD <−3 m/s, upward speed at least 1 m/s below its Boost peak; held ≥150 ms. |
-| Coast → Apogee → Descent | Smoothed vD >0.5 m/s, aD >−2 m/s², barometric climb rate <0.5 m/s, median height >1 m below recorded peak; GNSS vD >0 and altitude ≥0.5 m below its peak; finite attitude and gyro norm <20 rad/s; held ≥200 ms. Horizontal velocity and nose-down orientation are not required. Apogee report and Descent are emitted in order at confirmation. |
+| Coast → Apogee → Descent | Smoothed ESKF vD >0.5 m/s and aD >−2 m/s²; fresh qualified GNSS with ≥3 advancing descent epochs spanning ≥200 ms, confidence-positive vD and confidence-separated altitude decreases from both the peak and descent-window start. Combined evidence held ≥500 ms. Qualified pressure additionally requires climb rate <0.5 m/s and height >1 m below its peak; quarantined or missing pressure cannot veto the motion/GNSS path. Valid finite attitude/rates remain required, with no arbitrary spin-rate cutoff or horizontal-speed limit. Nose tilt is diagnostic only. Apogee report and Descent are emitted in order. |
 | Descent → Landed | ≥20 s of quiet raw IMU (norm 1700..2400 counts, each gyro axis ±40 counts), barometric range ≤2.5 m, fresh advancing GNSS epochs with speed ≤1.5 m/s, horizontal displacement ≤5 m and MSL change ≤5 m. GNSS accuracy limits hAcc ≤5 m, vAcc ≤8 m, sAcc ≤1 m/s. Missing/unstable evidence resets the window. |
 | Landed → Recovered | Radio command only. |
 
@@ -71,10 +81,14 @@ not a software fallback implemented here.
 ## Deployment details
 
 Each configured channel triggers once. An altitude channel must first have a
-valid observed AGL height above its selected threshold, then cross down through
+fresh qualified filtered AGL height above its selected threshold, then cross down through
 it after a confirmed apogee in Apogee/Descent. Setting a threshold above the whole
 flight does not cause an immediate fire at apogee. No automatic channel fires
 while Calibration, On-Pad, Boost or Coast. Manual tests are Calibration only.
+Raw pressure validity alone cannot establish or cross an altitude threshold;
+`filtered_valid=1` and a nonfuture observation no older than 200 ms are required.
+Quarantined altitude channels wait for requalification; apogee channels consume
+the confirmed event independently of barometric height validity.
 
 Arming requires every configured channel closed, a healthy idle hardware engine,
 and an armed-feed sample no older than 150 ms. A 10–18 V feed and three successive

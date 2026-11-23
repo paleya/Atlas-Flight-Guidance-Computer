@@ -3,9 +3,11 @@
 
 static void save(NavEstimate *out,const Eskf *f) {
     out->x=f->x; out->high_g=f->high_g; memcpy(out->p,f->p,sizeof out->p);
+    out->baro_guard=f->baro_guard;
 }
 static void restore(Eskf *f,const NavEstimate *in) {
     f->x=in->x; f->high_g=in->high_g; memcpy(f->p,in->p,sizeof f->p);
+    f->baro_guard=in->baro_guard;
 }
 static EskfResult cancel(const NavShared *s,NavReplayWorker *w,EskfResult result) {
     s->lock();
@@ -70,7 +72,10 @@ EskfResult nav_async_advance(const NavShared *s,NavReplayWorker *w,unsigned budg
                 n->history[i].estimate=w->corrected[i];
                 if (i==n->head) break;
             }
+            BaroGuard live_guard=n->filter.baro_guard;
             restore(&n->filter,&w->corrected[n->head]); n->filter.last_nis=w->filter.last_nis;
+            baro_guard_preserve(&n->filter.baro_guard,&live_guard);
+            n->history[n->head].estimate.baro_guard=n->filter.baro_guard;
             n->replay_active=w->active=false;
             s->unlock(); return ESKF_OK;
         }
@@ -85,7 +90,8 @@ EskfResult nav_async_advance(const NavShared *s,NavReplayWorker *w,unsigned budg
         if (r!=ESKF_OK) return cancel(s,w,r);
         for (unsigned i=0;i<w->input.count;i++) {
             const NavObservation *o=&w->input.observations[i];
-            r=o->magnetic ? eskf_mag(&w->filter,o->value) : eskf_baro(&w->filter,o->value[0]);
+            r=o->magnetic ? eskf_mag(&w->filter,o->value) :
+                o->pressure_trusted ? eskf_baro(&w->filter,o->value[0]) : ESKF_REJECTED;
             if (r!=ESKF_OK && r!=ESKF_REJECTED) return cancel(s,w,r);
         }
         save(&w->corrected[next],&w->filter); w->cursor=next; w->tick=w->input.tick;

@@ -2,10 +2,11 @@
 
 Atlas has two build targets for the STM32H743ZIT6. The **recorder** reads the five sensor packages, GNSS, PPS, and board voltages. It writes a timestamped SD log and transmits a phase-dependent subset over the RFD900x. The **ground** image relays that stream over USB to a laptop and can mirror it to a second SD card.
 
-The [22 November system audit](Docs/System-Audit.md) records six corrected findings,
-28 passing software suites, both checked firmware packages, and the remaining
-hardware/calibration and recovery-policy limits. The images are commissioning
-builds; autonomous roll remains neutral until measured servo directions are configured.
+The latest [resilience audit](Docs/Resilience-Audit.md) covers malformed packets, stale readings, sensor outages, processing stalls, output inhibition, restart behavior, storage failures and the remaining physical power-transient tests. It records the hardening and independent reviews performed after the earlier flight/apogee reviews. A reset still returns to Calibration with deployment disarmed; it does not restore flight state from nonvolatile memory.
+
+The [flight software review](Docs/Flight-Software-Review.md) traces all eight states, their transitions, onboard estimation and roll feedback. It records the latest corrections, 38 passing host tests, and the limits of the hardware evidence. A [printable copy](output/pdf/Atlas-Flight-Software-Review.pdf) is available. The [earlier system audit](Docs/System-Audit.md) covers the previous firmware packages. The production configuration inhibits autonomous roll because the four servo directions are unset.
+
+The subsequent [apogee and pressure review](Docs/Apogee-Pressure-Review.md) supersedes the earlier apogee/barometer descriptions, including those in the PDF/Word exports. It documents vertical-only confirmation at high horizontal speed, pressure quarantine across estimation and recovery, and measured confirmation delays of 1.3–3.1 seconds in the specified tests. Physical supersonic operation and acceptable recovery timing remain unverified.
 
 On Windows, double-click `Ground Station/Start.cmd`, select **Open CSV**, and choose `Tests/synthetic-bench.csv`. The 53 synthetic bench records include all five sensor packages, GNSS and PPS, ADC counts, radio status and an SD write report. Drag the replay slider to see the readings at a particular time. Expand **GNSS receiver details** to inspect position accuracy, course over ground and the receiver clock. Live USB uses a browser with Web Serial support. The dashboard and CSV processing run locally.
 
@@ -15,7 +16,7 @@ The **Hardware-in-the-loop roll test** panel runs a Calibration-only bench sessi
 
 For physical installation and operation, use the [flight startup guide](Docs/Flight-Computer-Startup.md) and [ground station startup guide](Docs/Ground-Station-Startup.md). Printable copies are in `output/pdf/`. They cover USB DFU and custom-header SWD programming, radio pairing, calibration, controls and first-boot checks.
 
-`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, dashboard and guides for a laptop without compilers. The kit predates the November 22 recorder and ground-system corrections. The corrected dashboard and postflight exporter are available directly in this checkout. [Audit and verification](Docs/Recorder-and-Ground-Review.md)
+`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, current dashboard, startup guides and the apogee/pressure and resilience reviews for a laptop without compilers. It has been refreshed after the November 22 resilience changes. The postflight exporter is available in this checkout. [Audit and verification](Docs/Resilience-Audit.md)
 
 Extract the kit and read `START-HERE.txt`. To refresh it after a build, render the guides with `Tools/render_startup_guides.py` (ReportLab required), then run `python Tools/package_startup_kit.py`.
 
@@ -76,6 +77,8 @@ To create a post-flight estimates CSV, give the analysis tool one recorder file 
 ```powershell
 python "State Estimation/reconstruct.py" Tests/synthetic-bench.csv -o bench-estimates.csv
 ```
+
+For a recording without usable GNSS, `python "State Estimation/reconstruct.py" flight.csv --pressure-only -o pressure.csv` exports measured pressure and relative height history at the recorded sample times. [Sensor outage behavior and limits](Docs/Flight-Software-Review.md#behavior-during-sensor-outages)
 
 Open the resulting estimates CSV in the dashboard. **Post-flight vectors** shows east, north, up, magnitude, azimuth and elevation side by side for position, velocity and acceleration. The history chart switches to filtered altitude. Missing derivatives and undefined directions appear as a dash.
 

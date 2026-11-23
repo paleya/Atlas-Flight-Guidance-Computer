@@ -17,6 +17,7 @@ static bool present[KIND_COUNT];
 static unsigned head, tail, count;
 static BootClock boot_clock;
 static uint32_t sequence, log_drops;
+static uint32_t reset_flags;
 static volatile uint32_t generation;
 static unsigned calibration_workers;
 static uint64_t anchor_utc, anchor_boot;
@@ -26,6 +27,7 @@ static volatile Phase phase;
 static FlightMotion flight_motion;
 static LaunchWindow launch_window;
 void submit_flight_motion(FlightMotion *m) {
+    if (!m) return;
     launch_sample(&launch_window,m,current_phase()==ON_PAD);
     taskENTER_CRITICAL(); flight_motion=*m; taskEXIT_CRITICAL();
 }
@@ -39,6 +41,8 @@ uint64_t uptime_ms(void) {
     return full;
 }
 void publish(Record *r) {
+    /* A damaged producer must not index outside either publication table. */
+    if (!r || (unsigned)r->kind >= KIND_COUNT) return;
     taskENTER_CRITICAL();
     r->uptime_ms = uptime_ms();
     r->utc_ms = anchor_utc ? anchor_utc + (r->uptime_ms - anchor_boot) : 0;
@@ -46,7 +50,9 @@ void publish(Record *r) {
     r->phase = phase;
     if (r->kind == GNSS && gnss_fix_3d(r->pvt)) {
         /* Keep the original timestamp when the receiver repeats an epoch. Log every raw packet. */
-        if (last_fix.kind != GNSS || read_u32le(r->pvt) != read_u32le(last_fix.pvt))
+        uint32_t epoch = read_u32le(r->pvt), previous = read_u32le(last_fix.pvt);
+        uint32_t forward = (epoch + 604800000u - previous) % 604800000u;
+        if (last_fix.kind != GNSS || (forward && forward < 302400000u))
             last_fix = *r;
         latest[GNSS] = last_fix;
     } else {
@@ -67,6 +73,7 @@ void publish(Record *r) {
     taskEXIT_CRITICAL();
 }
 bool read_latest(Kind k, Record *r) {
+    if (!r || (unsigned)k >= KIND_COUNT) return false;
     taskENTER_CRITICAL();
     bool found = present[k];
     if (found) {
@@ -76,6 +83,7 @@ bool read_latest(Kind k, Record *r) {
     return found;
 }
 bool take_log_record(Record *r) {
+    if (!r) return false;
     taskENTER_CRITICAL();
     bool available = count != 0;
     if (available) {
@@ -93,6 +101,7 @@ bool recorder_log_drained(void) {
     return done;
 }
 void set_device_status(Device d, int result) {
+    if (d < DEV_LSM || d > DEV_ADC) return;
     if (device_state[d] == result) {
         return;
     }
@@ -127,12 +136,14 @@ static void update_phase(void) {
         Record report;
         apogee_report(&report, observer.peak_m, uptime_ms(),
                       present[GNSS] && gnss_fix_3d(latest[GNSS].pvt) ? &last_fix : NULL);
+        report.value[6] = !observer.pressure_peak_incomplete;
         publish(&report);
     }
     publish_phase(observer.phase);
     taskEXIT_CRITICAL();
 }
 void publish_pressure(Record *sample) {
+    if (!sample || sample->kind != PRESSURE) return;
     xSemaphoreTake(observer_lock, portMAX_DELAY);
     int32_t pa = sample->value[2];
     Record imu, fix;
@@ -146,9 +157,32 @@ void publish_pressure(Record *sample) {
     sample->value[5] = valid ? (int32_t)(1000.0 * observer.relative_m) : 0;
     sample->value[6] = valid;
     sample->value[7] = valid ? (int32_t)(1000.0f*observer.smooth_baro) : 0;
+    /* Raw pressure stays available for diagnosis. Only trusted, newly filtered
+       height can be used as recovery-altitude evidence. */
+    sample->value[8] = valid && observer.filtered_valid;
+    sample->value[9] = valid && observer.pressure_trusted;
+    sample->value[10] = observer.tilt_over;
     /* The observation belongs before any resulting event, including the final landing row. */
     publish(sample);
     update_phase();
+    xSemaphoreGive(observer_lock);
+}
+/* A silent pressure sensor must not stop the motion/GNSS apogee observer.
+   Never republish the old pressure with a new timestamp. */
+static void observe_pressure_outage(void) {
+    Phase stage = current_phase();
+    if (stage != BOOST && stage != COAST && stage != ASCENT && stage != DESCENT) return;
+    xSemaphoreTake(observer_lock, portMAX_DELAY);
+    uint64_t now = uptime_ms();
+    Record pressure, imu, fix;
+    bool recent_pressure = read_latest(PRESSURE, &pressure) &&
+        pressure.uptime_ms <= now && now-pressure.uptime_ms <= 200;
+    if (!recent_pressure) {
+        bool have_imu = read_latest(IMU, &imu), have_fix = read_latest(GNSS, &fix);
+        taskENTER_CRITICAL(); observer.motion=flight_motion; taskEXIT_CRITICAL();
+        observer_sample(&observer, now, 0, have_imu ? &imu : NULL, have_fix ? &fix : NULL);
+        update_phase();
+    }
     xSemaphoreGive(observer_lock);
 }
 bool mark_pad(void) {
@@ -203,8 +237,10 @@ void calibration_work_end(void) {
     taskEXIT_CRITICAL();
 }
 void service_alive(Service s) {
+    if ((unsigned)s >= TASK_COUNT) return;
     heartbeat[s] = HAL_GetTick();
 }
+void app_set_reset_flags(uint32_t flags) { reset_flags = flags; }
 void RadioTask(void *argument) {
     (void)argument;
     for (;;) {
@@ -232,16 +268,23 @@ void app_init(void) {
         Error_Handler();
     }
     serial_begin();
-    Record boot = {.kind = BOOT, .value = {1, ATLAS_GROUND}};
+    Record boot = {.kind = BOOT, .value = {1, ATLAS_GROUND, (int32_t)reset_flags}};
     publish(&boot);
 }
 static void publish_flight_status(void) {
+    xSemaphoreTake(observer_lock, portMAX_DELAY);
     taskENTER_CRITICAL();
-    Record status = {.kind = FLIGHT_STATUS, .value = {phase}};
+    /* The cached fix retains its original receiver epoch through repeats and no-fix packets.
+       The supervisor timestamps its age even if both the receiver and motion stream go silent. */
+    bool have_fix = last_fix.kind == GNSS;
+    int packet_ok = present[GNSS] ? (int)gnss_fix_3d(latest[GNSS].pvt) : -1;
+    uint64_t age = have_fix ? uptime_ms() - last_fix.uptime_ms : 0;
+    int32_t fix_age_ms = !have_fix ? -1 : age > INT32_MAX ? INT32_MAX : (int32_t)age;
+    Record status = {.kind = FLIGHT_STATUS, .value = {phase, packet_ok, fix_age_ms,
+        observer.pressure_trusted, observer.tilt_over}};
     publish(&status);
-    if (phase == LANDED && last_fix.kind == GNSS) {
-        uint64_t age = status.uptime_ms - last_fix.uptime_ms;
-        if (age <= INT32_MAX && (last_fix.phase != LANDED || !gnss_fix_3d(latest[GNSS].pvt) ||
+    if (phase == LANDED && have_fix) {
+        if (age <= INT32_MAX && (last_fix.phase != LANDED || packet_ok == 0 ||
                                  age > 2000)) {
             const uint8_t *p = last_fix.pvt;
             Record location = {.kind = LAST_LOCATION, .value = {p[20], 1, p[23],
@@ -251,6 +294,7 @@ static void publish_flight_status(void) {
         }
     }
     taskEXIT_CRITICAL();
+    xSemaphoreGive(observer_lock);
 }
 void app_supervisor(void) {
     uint32_t last_health = 0, last_adc = 0;
@@ -268,6 +312,7 @@ void app_supervisor(void) {
         if (!ATLAS_GROUND && now - last_adc >= 20) {
             last_adc = now;
             acquire_adc();
+            observe_pressure_outage();
         }
         if (!ATLAS_GROUND) buzzer_service(current_phase());
         if (now - last_health >= 1000) {

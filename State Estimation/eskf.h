@@ -1,6 +1,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "../Helpers/baro_guard.h"
 
 enum { ESKF_N = 15, ESKF_M = 6, ESKF_ALIGN_SAMPLES = 2000 };
 #define ESKF_GRAVITY 9.80665f
@@ -51,6 +52,7 @@ typedef struct {
     float pressure_ref_pa, temperature_ref_k, mag_ref_n[3], mag_ref_norm;
     float last_nis;
     bool aligned, high_g;
+    BaroGuard baro_guard;
     EskfWorkspace work;
 } Eskf;
 

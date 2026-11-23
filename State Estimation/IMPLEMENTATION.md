@@ -15,6 +15,12 @@ ST's native ODR choices include 960 Hz and 1.92 kHz, rather than exactly 1 kHz.
 The core also accepts 0.001-second steps for simulation. Firmware computes each
 step from successive 1 MHz TIM2 timestamps, including 32-bit wrap, so the
 sensor oscillator's actual rate does not accumulate a fixed-step timing error.
+The onboard boundary independently requires 500..1500 microseconds between
+IMU samples. Duplicate, reordered or delayed epochs restart unfinished alignment
+and latch an aligned estimator invalid even if acquisition omitted a gap report.
+Gyro values at either signed 16-bit rail also invalidate the estimate; no second
+angular-rate sensor reconstructs the clipped interval. Acceleration saturation
+continues to use the separate high-g handoff described below.
 [LSM6DSV16B datasheet, Tables 48 and 51](https://www.st.com/resource/en/datasheet/lsm6dsv16b.pdf)
 
 INT1 only timestamps the edge and wakes the high-priority motion task. The task
@@ -38,8 +44,12 @@ configuration targets the 480 MHz capable H743 silicon revision V.
 Alignment starts in **On-Pad**, using 2,000 consecutive quiet samples
 (approximately 2.083 seconds at 960 Hz). Motion resets the collection window;
 per-axis sample variance also gates completion. The pressure and calibrated
-magnetic references must be fresh. Position, velocity and accelerometer bias
-start at zero; averaged gyro measurements initialize the gyro bias. Leveling,
+magnetic references must be fresh. Position and velocity start at zero by default.
+The pressure acquisition-valid flag must also be present; numerically plausible
+values from a failed acquisition cannot establish the alignment reference.
+When an initial state has been accepted in Calibration, the motion task applies
+that position and velocity on successful alignment. Accelerometer bias starts at
+zero, and averaged gyro measurements initialize the gyro bias. Leveling,
 tilt-compensated heading, declination and the field norm follow the supplied
 specification. The first valid 3D GNSS fix in On-Pad fixes the geographic origin.
 No new origin or alignment is created after launch.
@@ -96,8 +106,20 @@ Joseph covariance updates, right-side quaternion injection and the
 `I - skew(dtheta)/2` reset projection are applied in order. Candidate covariance
 is symmetrized and checked by Cholesky before commit; invalid numerical results
 leave the previous estimate intact. Barometric height uses the isothermal
-hypsometric equation with pad temperature in kelvins. Above 260 m/s its variance
-is multiplied by `1 + transonic_gain*((speed-260)/40)^2`.
+hypsometric equation with pad temperature in kelvins. Physical pressure trust now
+precedes the NIS test: full-vector speed >=220 m/s quarantines pressure, and
+continuous speed <=180 m/s for at least one second permits requalification.
+The shared policy is in `Helpers/baro_guard.h`. These conservative ground-speed
+thresholds are not measured Mach or calibrated port limits. The legacy variance
+schedule above 260 m/s remains present but cannot admit pressure through the
+quarantine. Increasing measurement variance alone would also relax the NIS gate.
+
+The pressure producer runs flight-observer qualification before sending the
+timestamped ESKF mailbox. A physically rejected sample remains rejected during
+GNSS replay even if the corrected trajectory has lower speed. Quarantine state
+is part of saved/replayed estimates; the final commit cannot clear a still-active
+live quarantine. Ordinary statistical outliers remain eligible for reevaluation.
+See `Docs/Apogee-Pressure-Review.md` for all consumers and remaining physical limits.
 
 ## GNSS timing and replay
 
@@ -109,11 +131,22 @@ their own iTOW offsets, including week rollover; they are not all assigned to
 the preceding PPS. Packet validity, freshness, duplicates and ordering are
 checked before fusion. `hAcc`, `vAcc`, and `sAcc` are converted from mm and mm/s
 to SI standard deviations, then squared, with small positive floors.
+After a timing-anchor outage beyond ten minutes or excessive clock drift, two
+forward whole-second packets with coherent PPS spacing are required to replace
+the stale anchor. One disagreeing packet cannot replace a fresh anchor; duplicate
+and backwards GPS epochs remain rejected. This restores timed fusion after a
+receiver outage when the IMU and pad origin remain valid; it does not recover an
+estimator invalidated by missing inertial history.
 [u-blox M9 interface description](https://content.u-blox.com/sites/default/files/u-blox-M9-SPG-4.04_InterfaceDescription_UBX-21022436.pdf)
 
 UART1 timestamps each received byte on the same timer. Packet arrival uses the
 final checksum byte's interrupt timestamp, preventing parser scheduling delays
 from associating an old whole-second packet with a newer PPS edge.
+The GNSS service rejects completed frames more than 100 ms behind that capture,
+or future-dated captures, before estimator/publication updates. Rejections count
+in `gnss_bad`; the stale payload is not archived as a fresh observation. Observer
+freshness is publication-based and therefore additionally includes bounded UART
+queue delay and receiver solution latency; it is separate from ESKF epoch timing.
 
 The 64-slot SRAM ring retains state, covariance, timestamp, input IMU sample,
 accelerometer selection and up to four barometer/magnetometer observations per

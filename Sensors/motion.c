@@ -20,19 +20,18 @@ void TIM6_DAC_IRQHandler(void) {
     /* Software-only deferred wakeup; TIM6 and DAC are not enabled. */
     if (owner) osThreadFlagsSet(owner,1u);
 }
-static int32_t scaled(float value, float scale) {
+static int32_t scaled(float value, float scale, bool available) {
+    if (!available) return INT32_MIN;
     float v=value*scale;
-    if (!isfinite(v)) return 0;
-    if (v>=2147483520.0f) return INT32_MAX;
-    if (v<=-2147483648.0f) return INT32_MIN;
+    if (!isfinite(v) || v>=2147483648.0f || v<=-2147483648.0f) return INT32_MIN;
     return (int32_t)v;
 }
 static void report_estimate(void) {
     EskfState x; EstimatorStatus s;
     estimator_snapshot(&x,&s);
     Record r={.kind=ESTIMATED_STATE};
-    for (unsigned i=0; i<3; i++) { r.value[i]=scaled(x.p[i],1000.0f); r.value[i+3]=scaled(x.v[i],1000.0f); }
-    for (unsigned i=0; i<4; i++) r.value[i+6]=scaled(x.q[i],1000000.0f);
+    for (unsigned i=0; i<3; i++) { r.value[i]=scaled(x.p[i],1000.0f,s.valid); r.value[i+3]=scaled(x.v[i],1000.0f,s.valid); }
+    for (unsigned i=0; i<4; i++) r.value[i+6]=scaled(x.q[i],1000000.0f,s.valid);
     r.value[10]=s.valid; r.value[11]=s.origin_set;
     publish(&r);
     r=(Record){.kind=ESTIMATOR_STATUS,.value={(int32_t)s.samples,(int32_t)s.missed_samples,
@@ -44,27 +43,27 @@ static void report_estimate(void) {
     EstimatorControlSample sample; estimator_control_sample(&sample);
     r=(Record){.kind=ESTIMATED_MOTION,.value={0}};
     for (unsigned i=0;i<3;i++) {
-        r.value[i]=scaled(sample.state.p[i],1000.0f);
-        r.value[i+3]=scaled(sample.state.v[i],1000.0f);
-        r.value[i+6]=scaled(sample.motion.acceleration_ned[i],1000.0f);
+        r.value[i]=scaled(sample.state.p[i],1000.0f,sample.valid);
+        r.value[i+3]=scaled(sample.state.v[i],1000.0f,sample.valid);
+        r.value[i+6]=scaled(sample.motion.acceleration_ned[i],1000.0f,sample.valid);
     }
     r.value[9]=sample.valid; r.value[10]=(int32_t)sample.time_us; publish(&r);
     r=(Record){.kind=ESTIMATED_POLAR};
     const float *vectors[]={sample.state.p,sample.state.v,sample.motion.acceleration_ned};
     for (unsigned i=0;i<3;i++) {
-        float polar[3]; bool angles=sample.valid && kinematics_polar(vectors[i],polar);
-        if (!sample.valid) polar[0]=polar[1]=polar[2]=0.0f;
-        r.value[3*i]=scaled(polar[0],1000.0f);
-        r.value[3*i+1]=angles ? scaled(polar[1],1000000.0f) : INT32_MIN;
-        r.value[3*i+2]=angles ? scaled(polar[2],1000000.0f) : INT32_MIN;
+        float polar[3]={0}; bool angles=sample.valid && kinematics_polar(vectors[i],polar);
+        r.value[3*i]=scaled(polar[0],1000.0f,sample.valid);
+        r.value[3*i+1]=scaled(polar[1],1000000.0f,angles && (vectors[i][0]!=0 || vectors[i][1]!=0));
+        r.value[3*i+2]=scaled(polar[2],1000000.0f,angles);
     }
     r.value[9]=sample.valid; r.value[10]=(int32_t)sample.time_us; publish(&r);
     r=(Record){.kind=ESTIMATED_ANGULAR};
     const unsigned axes[]={1,0,2}; /* MARC body: X span, Y nose, Z normal */
     for (unsigned i=0;i<3;i++) {
         float sign=i==2 ? -1.0f : 1.0f;
-        r.value[i]=scaled(sign*sample.motion.angular_rate[axes[i]],1000000.0f);
-        r.value[3+i]=scaled(sign*sample.motion.angular_acceleration[axes[i]],1000000.0f);
+        r.value[i]=scaled(sign*sample.motion.angular_rate[axes[i]],1000000.0f,sample.valid);
+        r.value[3+i]=scaled(sign*sample.motion.angular_acceleration[axes[i]],1000000.0f,
+                            sample.valid && sample.motion.angular_acceleration_valid);
     }
     r.value[6]=sample.valid; r.value[7]=sample.valid && sample.motion.angular_acceleration_valid;
     r.value[8]=(int32_t)sample.time_us; publish(&r);
@@ -140,12 +139,15 @@ void ReadMotionTask(void *argument) {
         do { edges=imu_edges; __DMB(); stamp=edge_us; __DMB(); after=imu_edges; } while (edges!=after);
         uint32_t elapsed=edges-previous; previous=edges;
         if (!elapsed) continue;
-        if (elapsed>1) estimator_gap(elapsed-1);
+        if (elapsed>1) { estimator_gap(elapsed-1); flight_roll_fault(); }
         uint32_t began=__HAL_TIM_GET_COUNTER(&htim2);
-        if (began-stamp>1500u) estimator_gap(1);
+        if (began-stamp>1500u) { estimator_gap(1); flight_roll_fault(); }
         poll_high_g(&adxl, SENSOR_NORMAL_READ);
-        if (!lsm_poll(stamp)) { estimator_gap(1); lsm=false; set_device_status(DEV_LSM,1); }
+        if (!lsm_poll(stamp)) { estimator_gap(1); flight_roll_fault(); lsm=false; set_device_status(DEV_LSM,1); }
         EstimatorControlSample sample; estimator_control_sample(&sample);
+        /* A healthy but not-yet-aligned step still publishes its acquisition
+         * timestamp. No-data polls do not: cancel manual leases on that gap too. */
+        if (sample.time_us!=stamp) flight_roll_fault();
         FlightMotion evidence={.time_ms=uptime_ms(),.valid=sample.valid && sample.time_us==stamp,
             .axial_force=sample.axial_specific_force,
             .rate_norm=hypotf(hypotf(sample.motion.angular_rate[0],sample.motion.angular_rate[1]),sample.motion.angular_rate[2])};

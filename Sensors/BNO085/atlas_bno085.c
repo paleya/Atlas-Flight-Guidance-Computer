@@ -459,6 +459,10 @@ static void atlas_bno085_async_callback(void *context, sh2_AsyncEvent_t *event)
     {
         ++sensor->health.async_resets;
     }
+    else if ((sensor != NULL) && (event != NULL) && (event->eventId == SH2_SHTP_EVENT))
+    {
+        ++sensor->health.protocol_errors;
+    }
 }
 
 /**
@@ -723,7 +727,9 @@ AtlasStatus AtlasBno085_Service(AtlasBno085 *sensor)
             break;
         }
         sh2_service();
-        if (sensor->transport_failed)
+        if (sensor->transport_failed || sensor->health.protocol_errors != protocol_errors_before ||
+            sensor->health.decode_errors != decode_errors_before ||
+            sensor->health.async_resets != async_resets_before)
         {
             break;
         }
@@ -738,10 +744,7 @@ AtlasStatus AtlasBno085_Service(AtlasBno085 *sensor)
     if ((sensor->health.protocol_errors != protocol_errors_before) ||
         (sensor->health.decode_errors != decode_errors_before))
     {
-        if (sensor->health.protocol_errors != protocol_errors_before)
-        {
-            atlas_bno085_abort_session(sensor);
-        }
+        atlas_bno085_abort_session(sensor);
         return ATLAS_ERROR_PROTOCOL;
     }
     if (sensor->health.async_resets != async_resets_before)

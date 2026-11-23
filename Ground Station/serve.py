@@ -3,6 +3,7 @@ import argparse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 from urllib.parse import urlsplit
 import webbrowser
 
@@ -30,7 +31,8 @@ if __name__ == "__main__":
         url = f"http://127.0.0.1:{server.server_port}/"
         print(url, flush=True)
         if not args.no_browser:
-            webbrowser.open(url)
+            # Some browser launchers wait for their window to close.
+            Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -18,6 +18,10 @@ void estimator_init(void);
 void estimator_bench_mode(bool enabled);
 void estimator_high_g(const Record *sample, uint32_t time_us);
 void estimator_magnetic(const Record *sample, uint32_t time_us);
+/* Call after observer publication sets PRESSURE.value[6] raw validity and
+ * value[9] acquisition trust; both must be true for measurement correction.
+ * Raw references remain available for stationary alignment; untrusted pressure
+ * never corrects an aligned estimate, including delayed GNSS replay. */
 void estimator_pressure(const Record *sample, uint32_t time_us);
 void estimator_pvt(const uint8_t pvt[92], uint32_t arrival_us, uint32_t pps_us, bool have_pps);
 void estimator_step(const Record *imu, uint32_t time_us, Phase phase);
@@ -32,7 +36,7 @@ typedef struct {
     Kinematics motion;
     float gyro_x_rad_s, axial_specific_force, pad_msl_m;
     uint32_t time_us;
-    bool valid, have_pad_msl;
+    bool valid, have_pad_msl, faulted;
 } EstimatorControlSample;
 bool estimator_control_sample(EstimatorControlSample *sample);
 /* Calibration command, applied after the next successful pad alignment. */

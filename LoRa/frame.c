@@ -2,6 +2,15 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool valid_payload(const char *payload, size_t length) {
+    /* Leave room for @, *hhhh, LF and the encoded buffer's terminator. */
+    if (!length || length > LINE_CAPACITY - 8) return false;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)payload[i];
+        if (c < 32 || c > 126 || c == '@' || c == '*') return false;
+    }
+    return true;
+}
 uint16_t frame_crc(const char *data, size_t n) {
     uint16_t crc = 0xffff;
     for (size_t i = 0; i < n; i++) {
@@ -14,7 +23,7 @@ uint16_t frame_crc(const char *data, size_t n) {
 }
 size_t frame_encode(const char *payload, char *line, size_t cap) {
     size_t n = strlen(payload);
-    if (!n || n + 8 > cap || strpbrk(payload, "@*\r\n")) {
+    if (!valid_payload(payload, n) || n + 8 > cap) {
         return 0;
     }
     int count = snprintf(line, cap, "@%s*%04X\n", payload, (unsigned)frame_crc(payload, n));
@@ -60,7 +69,7 @@ const char *frame_read(FrameReader *r, uint8_t b) {
                 }
                 expected = (uint16_t)(16 * expected + digit);
             }
-            if (expected == frame_crc(r->bytes, n)) {
+            if (valid_payload(r->bytes, n) && expected == frame_crc(r->bytes, n)) {
                 r->bytes[n] = '\0';
                 return r->bytes;
             }

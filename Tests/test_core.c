@@ -150,11 +150,13 @@ static void observations(void) {
     CHECK(o.phase == ON_PAD); /* Pressure alone must never declare launch. */
     double peak=45.0;
     o.phase=DESCENT; o.peak_m=peak; /* Landing fixtures; full transitions tested separately. */
+    o.have_pad_gnss=true; o.pad_gnss_m=0; o.pad_gnss_accuracy=0.5f; o.pad_baro_m=0;
     CHECK(!observer_recover(&o));
     Record imu = {.kind = IMU, .value = {0, 0, 0, 0, 0, 0, 2048}};
     Record fix = {.kind = GNSS}, report;
     fix.pvt[20] = 3;
     fix.pvt[21] = 1;
+    put32(fix.pvt+40,500); put32(fix.pvt+44,500); put32(fix.pvt+68,100);
     put32(fix.pvt + 48, 9000);
     fix.uptime_ms = 1700;
     apogee_report(&report, peak, 2000, &fix);
@@ -163,7 +165,7 @@ static void observations(void) {
     apogee_report(&report, peak, 5000, &fix);
     CHECK(!report.value[1] && report.value[2] == -1);
     put32(fix.pvt + 48, 0);
-    for (unsigned t = 3000; t <= 140000; t += 1000) {
+    for (unsigned t = 3000; t <= 140000; t += 20) {
         imu.uptime_ms = fix.uptime_ms = t;
         /* Fix loss, frozen epochs, rotation, drift and a stale IMU all veto landing. */
         fix.pvt[21] = t < 27000 ? 0 : 1;
@@ -172,7 +174,7 @@ static void observations(void) {
         put32(fix.pvt + 28, t >= 78000 && t < 105000 ? t * 2 : 0);
         if (t == 119000) imu.uptime_ms -= 1000;
         observer_sample(&o, t, 101210, &imu, &fix);
-        if (t < 140000) CHECK(o.phase == DESCENT);
+        if (t < 139020) CHECK(o.phase == DESCENT);
     }
     CHECK(o.phase == LANDED && observer_recover(&o) && !observer_pad(&o));
     CHECK(!observer_recover(&o) && o.phase == RECOVERED);
@@ -237,6 +239,14 @@ int main(void) {
     r = (Record){.kind = SD_STATUS, .value = {1, 4, -1, 100, -1}};
     CHECK(record_csv(&r, row, sizeof row) && strstr(row, "file_bytes=4294967295") &&
           strstr(row, "last_seq=4294967295"));
+    r = (Record){.kind = ESTIMATOR_STATUS, .value = {INT32_MIN, -1, 1, 1, 0}};
+    CHECK(record_csv(&r, row, sizeof row) && strstr(row, "samples=2147483648 missed=4294967295 aligned=1"));
+    r = (Record){.kind = ESTIMATOR_TIMING, .value = {INT32_MIN, -1}};
+    CHECK(record_csv(&r, row, sizeof row) && strstr(row, "worst_motion_us=2147483648 worst_replay_service_us=4294967295"));
+    r = (Record){.kind = ROLL_CONTROL};
+    r.value[4] = -75;
+    r.value[11] = -1;
+    CHECK(record_csv(&r, row, sizeof row) && strstr(row, "error_urad=-75") && strstr(row, "pwm_timeouts=4294967295"));
     puts("Recorder contracts passed.");
     return 0;
 }

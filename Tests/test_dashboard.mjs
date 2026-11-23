@@ -5,12 +5,15 @@ import {bodySensorReadings} from '../Ground Station/body-axes.mjs';
 import {onboardMotion} from '../Ground Station/onboard.mjs';
 import {drawCharts} from '../Ground Station/plots.mjs';
 import {AscentReview, reviewedPhase} from '../Ground Station/ascent-review.mjs';
-import {crc, frame, header, parseRow, position, Session, unframe} from '../Ground Station/protocol.mjs';
+import {crc, frame, header, parseRow, position, recorderFixIssue, Session, unframe} from '../Ground Station/protocol.mjs';
 
 assert.equal(crc('123456789'), 0x29b1);
 const line = frame('C1,42,ZERO').trimEnd();
 assert.equal(unframe(line), 'C1,42,ZERO');
 assert.equal(unframe(line.replace('42', '43')), null);
+for (const invalid of ['D1,tab\there', 'D1,nonascii\u00e9', 'D1,delete\x7f', 'D1,star*', 'D1,at@'])
+  assert.equal(unframe(frame(invalid).trimEnd()), null);
+assert.equal(unframe(frame('D1,field=1 field2=-2').trimEnd() + '\r'), 'D1,field=1 field2=-2');
 const csv =
     readFileSync(new URL('synthetic-bench.csv', import.meta.url), 'ascii').trimEnd().split(/\r?\n/);
 assert.equal(csv.shift(), header);
@@ -43,7 +46,36 @@ const point = parseEstimate('90,3300,,on-pad,45,-120,100.1,2.4,99.9,0.9', column
 assert.equal(position(point).speed, 2.4);
 assert.equal(point.utc, null);
 assert.equal(parseEstimate('90,3300,,on-pad,999,-120,100,2,99,0.9', columns), null);
+for (const latitude of [' ', '0x10', '0b1'])
+  assert.equal(parseEstimate('90,3300,,on-pad,' + latitude + ',-120,100,2,99,0.9', columns), null);
+assert.equal(parseEstimate('90,3300,,on-pad,4.5e1,-120,100,2,99,0.9', columns).v.lat_deg, 45);
+assert.equal(estimateHeader([...columns, 'lat_deg'].join(',')), null);
+for (const fields of ['pressure_pa=9007199254740993', 'pressure_pa=4294967296',
+    'pressure_pa=-2147483649', 'pressure_pa=2 pressure_pa=3'])
+  assert.equal(parseRow('2,30,,on-pad,ms5611,' + fields), null);
+assert.equal(parseRow('2,30,,on-pad,estimate,msl_mm=2000'), null);
+assert.equal(parseRow('2,30,,on-pad,estimator_status,samples=-2147483648').v.samples, 2147483648);
+assert.equal(parseRow('2,30,,on-pad,estimator_timing,worst_motion_us=-1').v.worst_motion_us, 4294967295);
+const diagnostics = parseRow('2,30,,on-pad,roll_control,error_urad=-3 pwm_timeouts=-1');
+assert.equal(diagnostics.v.error_urad, -3);
+assert.equal(diagnostics.v.pwm_timeouts, 4294967295);
 assert.equal(parseRow('9,99999999999999999999,,on-pad,boot,schema=1'), null);
+
+// Valid CRC/CSV syntax is not a reason to allocate unlimited source names or
+// retain every falsely labelled transition in a damaged stream.
+const bounded = new Session();
+for (let i=0;i<5000;i++) bounded.add(parseRow(`${i+1},${i},,calibration,unknown${i},value=0`));
+assert.equal(Object.keys(bounded.latest).length,128);
+assert.equal(bounded.bad,5000-128);
+const eventFlood = new Session();
+for (let i=0;i<15000;i++) {
+  eventFlood.add(parseRow(`${i+1},${i},,${i%2 ? 'coast' : 'boost'},phase,current=8`));
+  assert.ok(eventFlood.samples.length<4096);
+}
+eventFlood.close();
+assert.ok(eventFlood.samples.length<=4096);
+assert.equal(eventFlood.last.ms,14999);
+console.log('Damaged telemetry source and transition floods retain bounded history.');
 
 assert.equal(s.latest.angular.v.x_deg_s,-0.07);
 assert.equal(s.latest.angular.v.x_deg_s2,0);
@@ -147,6 +179,19 @@ function receiverRow(seq, ms, tow, {valid = true, day = 20, summary = ''} = {}) 
 }
 const reordered = new Session();
 const original = receiverRow(10, 1000, 1000);
+const interrupted = new Session();
+interrupted.add(original);
+interrupted.rejectRow('9,500,,calibration,gnss,pvt_hex=ab');
+assert.equal(interrupted.latest.gnss, original);
+interrupted.rejectRow('11,1100,,calibration,gnss\r');
+interrupted.add(receiverRow(12, 1200, 1000)); // Same receiver epoch cannot restore freshness.
+assert.equal(interrupted.latest.gnss, undefined);
+assert.equal(interrupted.lastFix, original);
+const resumed = parseRow('13,1500,,calibration,gnss,fix=3 ok=1 lat_e7=1 lon_e7=2');
+interrupted.add(resumed);
+assert.equal(interrupted.lastFix, resumed);
+assert.equal(interrupted.gnssSegment, 1);
+assert.equal(interrupted.bad, 2);
 const sd = parseRow('11,1250,,calibration,sd,file_rows=3');
 const invalid = receiverRow(20, 3000, 3000, {valid: false});
 for (const row of [original, sd, invalid, original]) reordered.add(row);
@@ -200,6 +245,18 @@ const wire = parseRow('13,604810001,,landed,location,fix=3 ok=1 sv=8 lat_e7=1000
 frozen.add(wire);
 assert.equal(position(frozen.latest.gnss).lat, 1);
 
+const replayedEpochs = new Session();
+replayedEpochs.add(receiverRow(1,0,10000));
+for (let i=1;i<=20;i++) replayedEpochs.add(receiverRow(i+1,i*1000,i%2 ? 9000 : 10000));
+assert.equal(replayedEpochs.latest.gnss.ms,0);
+assert.equal(replayedEpochs.lastFix.ms,0);
+replayedEpochs.add(receiverRow(22,21000,10000,{day:27})); // A bad date alone is not a new week.
+assert.equal(replayedEpochs.lastFix.ms,0);
+replayedEpochs.add(receiverRow(23,22000,11000));
+assert.equal(replayedEpochs.lastFix.ms,22000);
+replayedEpochs.add(receiverRow(24,23000,12000,{day:19})); // Previous receiver date is replay.
+assert.equal(replayedEpochs.lastFix.ms,22000);
+
 const capturedGyro = new Session();
 function gyro(seq, ms, sample, count) {
   return parseRow([seq, ms, '', 'calibration', 'lsm6',
@@ -226,6 +283,17 @@ assert.deepEqual(onboardMotion(vertical, 0).vectors[0].polar, [1, null, Math.PI/
 assert.deepEqual(onboardMotion(vertical, 0).vectors[1].polar, [0, null, null]);
 vertical.estimated_polar = {ms: 0, v: {valid: 1, sample_us32: 10, p_mm: 1000, p_az_urad: 0, p_el_urad: 1570796}};
 assert.deepEqual(onboardMotion(vertical, 0).vectors[0].polar, [1, null, 1.570796]);
+const wrappedPolar = {...vertical, estimated_motion: {...vertical.estimated_motion, ms: 4294967}};
+assert.deepEqual(onboardMotion(wrappedPolar, 4294967).vectors[0].polar, [1, null, Math.PI/2]);
+const sameTickMotion = {...vertical, estimated_motion: {...vertical.estimated_motion, seq: 0}};
+sameTickMotion.estimator_status = {seq: 0xffffffff, ms: 0, v: {valid: 0}};
+assert.ok(onboardMotion(sameTickMotion, 0));
+sameTickMotion.estimator_status.seq = 1;
+assert.equal(onboardMotion(sameTickMotion, 0), null);
+const olderStatus = parseRow('4294967295,0,,on-pad,flight_status,gnss_fix_ok=0');
+const sameTickFix = parseRow('0,0,,on-pad,location,fix=3 ok=1 lat_e7=1 lon_e7=2');
+assert.equal(recorderFixIssue(olderStatus, sameTickFix, 0), '');
+assert.match(recorderFixIssue({...olderStatus, seq: 1}, sameTickFix, 0), /no valid 3D fix/);
 
 function traceCanvas() {
   const path = [];
@@ -235,6 +303,32 @@ function traceCanvas() {
   return {path, clientWidth: 400, clientHeight: 240, getContext: () => ctx};
 }
 globalThis.window = {devicePixelRatio: 1};
+const validMotion = seq => parseRow(seq + ',' + (seq*500) + ',,calibration,estimated_motion,valid=1 pd_mm=-1000');
+const altitudeGap = new Session();
+altitudeGap.add(validMotion(1));
+altitudeGap.add(parseRow('2,1000,,calibration,estimated_motion,valid=1 pd_mm=-2147483648'));
+altitudeGap.add(validMotion(3));
+const altitudePlot = traceCanvas();
+drawCharts(altitudeGap.samples, 2, 'estimated', altitudePlot, traceCanvas());
+assert.deepEqual(altitudePlot.path, ['move', 'move']);
+const diagnosticsGap = new Session();
+for (const [i, fields] of [
+  'location,fix=3 ok=1 lat_e7=1 lon_e7=2 msl_mm=20',
+  'estimated_motion,valid=1 pd_mm=-1000 sample_us32=10',
+  'estimator_status,valid=0',
+  'flight_status,gnss_fix_ok=0 gnss_fix_age_ms=900',
+  'location,fix=3 ok=1 lat_e7=2 lon_e7=3 msl_mm=30',
+  'estimated_motion,valid=1 pd_mm=-2000 sample_us32=20',
+].entries()) diagnosticsGap.add(parseRow([i, i*500, '', 'on-pad', fields].join(',')));
+const statusHistory = traceCanvas(), statusTrack = traceCanvas();
+drawCharts(diagnosticsGap.samples, 5, 'estimated', statusHistory, statusTrack);
+assert.deepEqual(statusHistory.path, ['move', 'move']);
+assert.deepEqual(statusTrack.path, ['move', 'move']);
+diagnosticsGap.rejectRow('7,3000,,on-pad,estimated_motion,valid=broken');
+diagnosticsGap.add(parseRow('6,2900,,on-pad,estimated_motion,valid=1 pd_mm=-500 sample_us32=21'));
+assert.equal(diagnosticsGap.latest.estimated_motion, undefined);
+diagnosticsGap.add(parseRow('8,3500,,on-pad,estimated_motion,valid=1 pd_mm=-500 sample_us32=22'));
+assert.equal(diagnosticsGap.latest.estimated_motion.seq, 8);
 const compacted = new Session();
 compacted.add(receiverRow(1, 0, 0));
 compacted.add(receiverRow(2, 100, 100, {valid: false}));
@@ -257,4 +351,20 @@ drawCharts(estimated.samples, 1, 'filtered', replayHistory, replayTrack);
 assert.deepEqual(replayTrack.path, ['move', 'move']);
 assert.deepEqual(replayHistory.path, ['move', 'move']);
 assert.equal(estimated.summaryMismatches, 1);
+// Long recordings compact the display snapshots. Continuous input must keep
+// a continuous line even when the saved display points are >4 seconds apart.
+const longLog = new Session();
+for (let i = 0; i < 44000; i++) {
+  const ms = (i + (i >= 22000 ? 12 : 0)) * 500;
+  longLog.add(parseRow([2*i, ms, '', 'calibration', 'location',
+    'fix=3 ok=1 lat_e7=0 lon_e7=0 msl_mm=200'].join(',')));
+  longLog.add(parseRow([2*i+1, ms, '', 'calibration', 'ms5611',
+    'relative_mm=100 relative_valid=' + Number(i !== 40001)].join(',')));
+}
+longLog.close();
+assert.ok(longLog.interval > 4000);
+const longHistory = traceCanvas(), longTrack = traceCanvas();
+drawCharts(longLog.samples, longLog.samples.length - 1, 'relative', longHistory, longTrack);
+assert.equal(longTrack.path.filter(op => op === 'move').length, 2);
+assert.equal(longHistory.path.filter(op => op === 'move').length, 3);
 console.log('Delayed rows, reboot evidence, frozen GPS epochs, authoritative payloads, timer wrap, vertical angles and chart gaps passed.');

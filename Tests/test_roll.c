@@ -84,7 +84,13 @@ static void controller(void) {
     c.config.single_fin=false; c.config.damping=damping; m.damping=-0.2f;
     u.time_us+=1042; roll_step(&c,&u); NEAR(m.moment,c.output.inertia*c.output.acceleration_rad_s2+0.2f,1e-6f);
     u.state.p[2]=-3000; u.state.v[2]=-400; u.time_us+=1042; roll_step(&c,&u);
-    CHECK(m.h==2200.0f && m.v==320.0f);
+    CHECK(c.output.altitude_input_m==2200.0f && c.output.speed_input_m_s==320.0f);
+    CHECK(c.output.inhibit&ROLL_INHIBIT_ENVELOPE); neutral(&c);
+    u.state.p[2]=-200; u.state.v[2]=-400; u.time_us+=1042; roll_step(&c,&u);
+    CHECK(c.output.inhibit&ROLL_INHIBIT_ENVELOPE); neutral(&c);
+    u.state.p[2]=1; u.state.v[2]=-100; u.time_us+=1042; roll_step(&c,&u);
+    CHECK(c.output.inhibit&ROLL_INHIBIT_ENVELOPE); neutral(&c);
+    u.state.p[2]=-200;
     c.config.inertia_wet=0.2f; c.config.inertia_dry=0.1f; c.config.burn_s=0.1f;
     c.elapsed_launch_s=0.05f-0.001042f; u.time_us+=1042; roll_step(&c,&u); NEAR(c.output.inertia,0.15f,1e-6f);
     c.elapsed_launch_s=0.2f; u.time_us+=1042; roll_step(&c,&u);

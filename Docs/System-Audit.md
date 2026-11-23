@@ -6,6 +6,8 @@ deployment/continuity, logging, camera/buzzer, RTOS, packaging and upload tools.
 
 ## Result
 
+This report describes an earlier snapshot. The [subsequent flight software review](Flight-Software-Review.md) covers the current corrections and clarifies that the model checks bounded inputs. A successful model calculation cannot establish that the original flight condition was within the source data range.
+
 The software audit and corrective work are complete for this checkout. **All 28
 automated suites pass**, both STM32 firmware images build and pass offline package
 validation, and additional compiler analysis reports no diagnostics. Six findings

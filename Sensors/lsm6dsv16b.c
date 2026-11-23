@@ -4,10 +4,12 @@
 #include "onboard.h"
 static GyroCalibration calibration;
 static bool collecting_bias;
+static uint32_t last_sample_ms;
 static const SpiChip chip = {&hspi3, CS_LSM6DSV16B_GPIO_Port, CS_LSM6DSV16B_Pin};
 bool lsm_start(void) {
     calibration = (GyroCalibration){0};
     collecting_bias = true;
+    last_sample_ms = HAL_GetTick();
     uint8_t id, reset = 1;
     if (!spi_read(chip, 0x8f, &id, 1) || id != 0x71 || !spi_write(chip, 0x12, 1)) {
         return false;
@@ -31,11 +33,12 @@ bool lsm_poll(uint32_t sample_us) {
     }
     if ((status & 3) != 3) {
         estimator_gap(1);
-        return true;
+        return HAL_GetTick() - last_sample_ms < 100u;
     }
     if (!spi_read(chip, 0xa0, data, sizeof data)) {
         return false;
     }
+    last_sample_ms = HAL_GetTick();
     Record r = {.kind = IMU};
     for (unsigned i = 0; i < 7; i++) {
         r.value[i] = (int16_t)read_u16le(data + 2 * i);

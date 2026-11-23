@@ -28,6 +28,8 @@ bool flight_servo_request(unsigned ch,int32_t md,unsigned duration) {
 
 void flight_roll_init(void) {
     hil_reset(); hil_selected=false;
+    bench.pending=false; bench_us=0;
+    for (unsigned i=0;i<4;i++) bench_angles[i]=0.0f;
     RollConfig cfg; roll_default_config(&cfg); cfd_defaults(&model);
     cfg.inverse=cfd_roll_inverse; cfg.model=&model;
     static const int direction[4]={0,0,0,0}; /* PCB PWM3, PWM4, PWM5, PWM6 */
@@ -49,6 +51,9 @@ void flight_roll_step(uint32_t sample_us) {
         taskENTER_CRITICAL(); bench.pending=false; taskEXIT_CRITICAL();
         flight_actuator_service(sample_us); return;
     }
+    /* Unaligned Calibration may still use explicit bench commands, but a
+     * latched numerical/saturation/timing fault must revoke its old lease. */
+    if (sample.faulted) flight_roll_fault();
     Phase phase=current_phase();
     if (sample.valid && phase==ON_PAD && !controller.have_reference)
         roll_set_reference(&controller,sample.state.q);
@@ -84,6 +89,8 @@ void flight_actuator_service(uint32_t us) {
     servo_pwm_write(output->pwm_us,us);
 }
 void flight_roll_fault(void) {
+    taskENTER_CRITICAL(); bench.pending=false; taskEXIT_CRITICAL();
+    for (unsigned i=0;i<4;i++) bench_angles[i]=0.0f;
     hil_fault(); hil_selected=false;
     roll_neutral(&controller,ROLL_INHIBIT_ESTIMATE); servo_pwm_neutral();
 }

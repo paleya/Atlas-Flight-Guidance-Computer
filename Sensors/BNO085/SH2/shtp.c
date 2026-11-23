@@ -198,13 +198,6 @@ static void rxAssemble(shtp_t *pShtp, uint8_t *in, uint16_t len, uint32_t t_us)
     chan = in[2];
     seq = in[3];
 
-    if (seq != pShtp->chan[chan].nextInSeq){
-        if (pShtp->eventCallback) {
-            pShtp->eventCallback(pShtp->eventCookie,
-                                 SHTP_BAD_SN);
-        }
-    }
-    
     if (payloadLen < SHTP_HDR_LEN) {
         pShtp->rxShortFragments++;
         if (pShtp->eventCallback) {
@@ -220,6 +213,18 @@ static void rxAssemble(shtp_t *pShtp, uint8_t *in, uint16_t len, uint32_t t_us)
         if (pShtp->eventCallback) {
             pShtp->eventCallback(pShtp->eventCookie, SHTP_BAD_RX_CHAN);
         }
+        return;
+    }
+
+    // Atlas: validate an untrusted channel before indexing its sequence state.
+    if (seq != pShtp->chan[chan].nextInSeq) {
+        if (pShtp->eventCallback) {
+            pShtp->eventCallback(pShtp->eventCookie, SHTP_BAD_SN);
+        }
+        // Never publish a replayed/reordered cargo before the client sees its
+        // error. Drop any partial assembly and resynchronize at the next frame.
+        pShtp->inRemaining = 0;
+        pShtp->chan[chan].nextInSeq = seq + 1;
         return;
     }
 
@@ -250,6 +255,13 @@ static void rxAssemble(shtp_t *pShtp, uint8_t *in, uint16_t len, uint32_t t_us)
     pShtp->chan[chan].nextInSeq = seq + 1;
 
     if (pShtp->inRemaining == 0) {
+        // A continuation with no matching prefix is not a complete new report.
+        if (continuation) {
+            if (pShtp->eventCallback) {
+                pShtp->eventCallback(pShtp->eventCookie, SHTP_BAD_FRAGMENT);
+            }
+            return;
+        }
         if (payloadLen > sizeof(pShtp->inPayload)) {
             // Error: This payload won't fit! Discard it.
             pShtp->rxTooLargePayloads++;

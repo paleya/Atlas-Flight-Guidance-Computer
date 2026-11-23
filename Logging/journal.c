@@ -35,7 +35,9 @@ JournalOpen journal_open(Journal *j, bool ground) {
         char path[16];
         snprintf(path, sizeof path, "0:%c%07u.CSV", ground ? 'G' : 'A', j->next_file);
         FRESULT result = f_open(&j->file, path, FA_WRITE | FA_CREATE_NEW);
-        if (result == FR_EXIST) {
+        /* FatFs also reports FR_DENIED for an existing read-only file or directory.
+           A full root directory can return the same error without a name collision. */
+        if (result == FR_EXIST || (result == FR_DENIED && f_stat(path, NULL) == FR_OK)) {
             j->next_file++;
             continue;
         }

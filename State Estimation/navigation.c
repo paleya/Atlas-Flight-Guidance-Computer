@@ -5,9 +5,11 @@
 
 static void save(NavEstimate *out, const Eskf *f) {
     out->x=f->x; out->high_g=f->high_g; memcpy(out->p,f->p,sizeof out->p);
+    out->baro_guard=f->baro_guard;
 }
 static void restore(Eskf *f, const NavEstimate *in) {
     f->x=in->x; f->high_g=in->high_g; memcpy(f->p,in->p,sizeof f->p);
+    f->baro_guard=in->baro_guard;
 }
 bool nav_init(Navigation *n, const EskfConfig *c) {
     if (!n || !c) return false;
@@ -42,16 +44,23 @@ static EskfResult observation(Navigation *n, const NavObservation *o) {
     if (!n || !n->count) return ESKF_NOT_READY;
     NavSlot *s=&n->history[n->head];
     if (s->count==NAV_OBSERVATIONS) return ESKF_FULL;
-    EskfResult result=o->magnetic ? eskf_mag(&n->filter,o->value) : eskf_baro(&n->filter,o->value[0]);
-    /* Keep gated observations as well: the corrected trajectory may pass them. */
+    EskfResult result=o->magnetic ? eskf_mag(&n->filter,o->value) :
+        o->pressure_trusted ? eskf_baro(&n->filter,o->value[0]) : ESKF_REJECTED;
+    /* Keep rejected observations with provenance: only statistical rejection
+     * may be reconsidered after a trajectory correction, never physical trust. */
     if (result==ESKF_OK || result==ESKF_REJECTED) {
         s->observations[s->count++]=*o;
+        if (!o->magnetic) s->observations[s->count-1].pressure_trusted=
+            o->pressure_trusted && !n->filter.baro_guard.blocked;
         save(&s->estimate,&n->filter);
     }
     return result;
 }
 EskfResult nav_baro(Navigation *n, float pa) {
-    NavObservation o={.value={pa}}; return observation(n,&o);
+    return nav_baro_qualified(n,pa,true);
+}
+EskfResult nav_baro_qualified(Navigation *n, float pa, bool trusted) {
+    NavObservation o={.value={pa},.pressure_trusted=trusted}; return observation(n,&o);
 }
 EskfResult nav_mag(Navigation *n, const float raw[3]) {
     if (!raw) return ESKF_INVALID;
@@ -102,7 +111,8 @@ EskfResult nav_replay_advance(Navigation *n, unsigned budget) {
         if (result!=ESKF_OK) { n->replay_active=false; return result; }
         for (unsigned i=0; i<s->count; i++) {
             const NavObservation *o=&s->observations[i];
-            result=o->magnetic ? eskf_mag(&n->replay,o->value) : eskf_baro(&n->replay,o->value[0]);
+            result=o->magnetic ? eskf_mag(&n->replay,o->value) :
+                o->pressure_trusted ? eskf_baro(&n->replay,o->value[0]) : ESKF_REJECTED;
             if (result!=ESKF_OK && result!=ESKF_REJECTED) { n->replay_active=false; return result; }
         }
         save(&n->corrected[next],&n->replay);
@@ -117,7 +127,10 @@ EskfResult nav_replay_advance(Navigation *n, unsigned budget) {
         n->history[i].estimate=n->corrected[i];
         if (i==n->head) break;
     }
+    BaroGuard live_guard=n->filter.baro_guard;
     restore(&n->filter,&n->corrected[n->head]);
+    baro_guard_preserve(&n->filter.baro_guard,&live_guard);
+    n->history[n->head].estimate.baro_guard=n->filter.baro_guard;
     n->filter.last_nis=n->replay.last_nis;
     n->replay_active=false;
     return ESKF_OK;
@@ -181,10 +194,21 @@ bool nav_time_anchor(NavTime *c, const uint8_t pvt[92], uint32_t pps, uint32_t n
         now-pps>65000u) return false;
     if (c->valid) {
         uint32_t delta=(u32(pvt)+604800000u-c->itow_ms)%604800000u;
-        if (!delta || delta>600000u) return false;
+        if (!delta || delta>302400000u) { c->candidate=false; return false; }
         int32_t drift=(int32_t)((pps-c->pps_us)-delta*1000u);
         int32_t tolerance=2000+(int32_t)(delta/10u); /* 100 ppm holdover */
-        if (drift < -tolerance || drift > tolerance) return false;
+        if (delta>600000u || drift < -tolerance || drift > tolerance) {
+            /* Never replace a fresh anchor because of a disagreeing packet.
+             * Once stale, require consecutive PPS/time pairs; a single bad
+             * resolved-time packet cannot retime navigation. */
+            if (now-c->pps_us<=1500000u) return false;
+            uint32_t step=(u32(pvt)+604800000u-c->candidate_itow_ms)%604800000u;
+            int32_t candidate_drift=(int32_t)((pps-c->candidate_pps_us)-step*1000u);
+            if (!c->candidate || !step || step>2000u || candidate_drift < -2200 || candidate_drift > 2200) {
+                c->candidate=true; c->candidate_pps_us=pps; c->candidate_itow_ms=u32(pvt);
+                return false;
+            }
+        }
     }
     *c=(NavTime){.pps_us=pps,.itow_ms=u32(pvt),.valid=true};
     return true;
@@ -211,7 +235,7 @@ void nav_adxl_body(const int32_t raw[3], float out[3]) {
                                       atlas_adxl_accel_offset[i])*atlas_adxl_accel_scale[i];
 }
 void nav_mmc_body(const int32_t raw[3], float out[3]) {
-    out[0]=-(float)(raw[1]-131072)*(100.0f/16384.0f);
-    out[1]=-(float)(raw[0]-131072)*(100.0f/16384.0f);
-    out[2]=-(float)(raw[2]-131072)*(100.0f/16384.0f);
+    out[0]=-((float)raw[1]-131072.0f)*(100.0f/16384.0f);
+    out[1]=-((float)raw[0]-131072.0f)*(100.0f/16384.0f);
+    out[2]=-((float)raw[2]-131072.0f)*(100.0f/16384.0f);
 }

@@ -1,5 +1,23 @@
 # Recorder data and radio protocol
 
+## Resilience additions (22 November 2026)
+
+`boot` retains schema 1 and adds `reset_flags`: the STM32 RCC RSR register
+captured before clearing its sticky reset-cause flags. Treat the signed decimal
+field as a 32-bit mask when decoding it. It is diagnostic evidence; reset still
+starts a new Calibration session and does not restore flight state or arming.
+
+Radio/USB control frames buffered for one second or longer are rejected with
+`EXPIRED`, except `PYRO_DISARM` and `HIL_STOP`. Ground outgoing commands also
+expire after one second, and STOP/DISARM purge the pending ground command queue.
+USB reinitialization discards buffered input. A command acknowledgement confirms
+software handling, not physical actuation or an end-to-end delivery deadline.
+
+Successful HIL START session IDs are retained for the boot. After 32 successful
+sessions, new starts return `HIL_SESSION_LIMIT`; old IDs cannot restart a session.
+The [resilience audit](../Docs/Resilience-Audit.md) documents fault handling,
+verification and limits, including the legacy protocol's lack of authentication.
+
 ## Roll-control diagnostics
 
 The recorder adds three 10 Hz SD record kinds after the existing schema IDs.
@@ -34,12 +52,35 @@ measure that edge. See [implementation and configuration](<../Control Algorithm/
 | `pyro_status` | `armed`, `populated_mask`, `active_mask`, `supply_present`, `hardware_fault`, `sample_age_ms` |
 | `pyro1` … `pyro5` | `mode`, `altitude_mm` AGL, `stage`, `attempts`, `continuity` |
 
-Motion groups are published at 10 Hz. NED polar azimuth is North toward East;
-elevation is positive Up. Undefined zero-vector angles use INT32_MIN. Body angular
+Motion groups are published at 10 Hz. Current firmware writes `INT32_MIN`
+(-2147483648) for an unavailable, nonfinite or unrepresentable state or motion
+component. On older recordings, check `valid` and `derivative_valid` before using
+numeric fields, since they can retain the preceding value or contain zero.
+NED polar azimuth is North toward East and elevation is positive Up. Both angles
+are unavailable for a zero vector. A vertical vector also lacks an azimuth. Body angular
 vectors use the MARC/CAD axes (X span, Y nose, Z normal), distinct from the ESKF's
 internal X-nose frame. Divide scaled integers by 1000 or 1,000,000 to obtain SI.
 The dashboard shows SI; independent telemetry groups retain their sample IDs.
-`ms5611.filtered_mm` adds low-pass median-pressure height for altitude triggers.
+`ms5611.relative_valid` qualifies only the numeric raw relative height (`relative_mm`).
+`filtered_valid=1` means this observation produced a physically qualified,
+median-based filtered height in `filtered_mm`; recovery requires this flag.
+High-speed quarantine, pressure jumps, GNSS disagreement, gaps and requalification
+can leave raw `relative_valid=1` but `filtered_valid=0`. `pressure_trusted` reports
+physical qualification; median priming can still leave `filtered_valid=0`.
+`tilt_over` reports sustained quaternion nose tilt, not an apogee trigger.
+Compact airborne `height` packets now carry the filtered height and its trust
+validity. Raw pressure/height remain in the full SD records for diagnosis.
+Older archives lacking these fields have unspecified physical qualification.
+
+GNSS frames with a final UART byte more than 100 ms old at processing, or a
+future capture timestamp, are discarded before publication/fusion. They increase
+`gnss_bad`; their payload is not archived as a fresh fix. GNSS observation age
+remains publication-based, separate from receiver measurement epoch timing.
+
+`flight_status` also carries `pressure_trusted` and `tilt_over`, including during
+pressure outages. `apogee_report.peak_complete=0` marks the reported barometric
+peak as incomplete because pressure was excluded during flight; it must not be
+presented as a verified maximum altitude. Missing flags in older files are unknown.
 
 Pyro mode: 0 unused, 1 apogee, 2 descending altitude, 3 manual only. Stage:
 0 idle, 1 pending, 2 pulsing, 3 waiting, 4 done, 5 continuity stopped, 6 canceled.
@@ -76,13 +117,13 @@ If the primary IMU fails or its interrupt stops, the motion task continues polli
 
 For a full `gnss` row, the 92-byte NAV-PVT payload supplies position, velocity, fix validity and satellite count. The dashboard and exporter compare every supplied integer summary field against that payload and report discrepancies. Compact `location` and `nav_track` rows use their supplied fields. For full valid fixes, observation age runs from the first publication of each receiver epoch. Repeated time-of-week values keep that age, including through a loss of fix. A valid receiver date can identify the same time of week in a later week. Raw packets retain their own publication timestamps.
 
-The postflight export adds `gnss_summary_mismatch` (1 for a conflicting source row) and `gnss_segment` (increments across an observed fix loss). The dashboard keeps these breaks when it reduces plot history or reads an estimates CSV. Earlier estimates files can only show gaps evidenced by their own rows.
+The postflight export adds `gnss_summary_mismatch` (1 for a conflicting source row) and `gnss_segment`. A new segment begins after an invalid or damaged GNSS record, a receiver interval outside 0.02–3 seconds, a recorder observation gap above 3.5 seconds, or an incompatible change in receiver date. Acceleration is empty and the vertical filter restarts on the first fix of the new segment. The dashboard keeps exported segment breaks when it reduces plot history. Earlier estimates files can only show gaps evidenced by their own rows.
 
 Chip values use native axes. LSM6 acceleration is 0.488 mg/count and angular rate is 0.070 °/s/count at the configured ranges. ADXL375 acceleration is nominally 49 mg/count. MMC5983MA fields use an unsigned midpoint of 131072 and nominal 16384 counts/gauss. The SH-2 rotation fields use Q14 for the quaternion, milliradians for accuracy and the hub's quality code. Pressure uses Pa, temperature uses hundredths of °C, and rail values use mV. Device status code zero indicates a successful driver operation. A value of -999 in the aggregate device row indicates that initial setup is pending.
 
 ## Storage behavior
 
-FatFs opens `A0000000.CSV`, `A0000001.CSV`, and subsequent names with create-new semantics. The ground bridge uses the `G` prefix and writes received vehicle rows with their original sequence and clocks. Use a FAT12/16/32 card.
+FatFs opens `A0000000.CSV`, `A0000001.CSV`, and subsequent names with create-new semantics. It skips names occupied by a file or directory, including read-only files. The ground bridge uses the `G` prefix and writes received vehicle rows with their original sequence and clocks. Its mirror-drop count includes empty, oversized and multiline rows as well as rows lost when its queue fills. Use a FAT12/16/32 card.
 
 The writer batches up to 8 KiB. It normally syncs when it has at least 4 KiB or 250 ms have elapsed. It retains the batch in RAM until a successful sync. On failure it detaches, retries, and writes the retained batch into a new file. A partial old segment and its successor can contain matching sequence numbers. Replay ignores an unterminated final row. Post-flight reconstruction verifies and removes matching overlap between segments. The vehicle queue holds 384 records. A long outage exhausts that queue and increments the drop count. Power loss can discard the unsynced tail or interrupt the card's internal writes. Actual throughput and power-cut behavior depend on the card and hardware.
 
@@ -123,10 +164,12 @@ The ground bridge forwards validated command frames to the recorder. The recorde
 | Phase | Vehicle telemetry | Accepted commands |
 | --- | --- | --- |
 | Calibration | Latest raw groups, GNSS, ADC/rails/continuity, sensor/rail checks, camera, estimates, servo commands, pyro status, clock and link diagnostics | `TIME`, `SETUP`, `ZERO`, `REF`, `BEEP`, `CAM`, `SERVO`, `INITIAL`, `PYRO_CFG`, `PYRO_ARM`, `PYRO_FIRE`, `PYRO_DISARM`; radio-only `PING` and `PAD`. Pad entry needs three valid pressure readings and a fresh latest sample. |
-| On-pad | GNSS, pressure, primary IMU, rails/continuity, storage/health/camera, Cartesian/polar/angular estimates, pyro and flight status | `TIME`, `PYRO_DISARM` |
-| Boost, Coast and Descent | Compact GNSS, ESKF position/velocity/acceleration, barometric height, pyro and flight status. A retained apogee report is sent once per writable transport. | `PYRO_DISARM` |
+| On-pad | GNSS, pressure, primary IMU, rails/continuity, storage/health/camera, device status, Cartesian/polar/angular estimates, estimator, pyro and flight status | `TIME`, `PYRO_DISARM` |
+| Boost, Coast and Descent | Compact GNSS, ESKF position/velocity/acceleration, barometric height, device, estimator, pyro and flight status. A retained apogee report is sent once per writable transport. | `PYRO_DISARM` |
 | Landed | Flight status, final SD status and GNSS position (eligible every two seconds); a last-known position includes fix age when needed. | `SERVO`, `PYRO_DISARM`, radio-only `RECOVER` |
 | Recovered | Scheduled telemetry stops. Recovery retry and disarm acknowledgements remain available. | Retry of the acknowledged `RECOVER`, `PYRO_DISARM` |
+
+The supervisor publishes `flight_status` about once per second. In newer rows, `gnss_fix_ok` is -1 before the first receiver packet, 0 when the latest packet lacks a qualifying fix, and 1 when it qualifies. Packet validity alone does not tell the age. `gnss_fix_age_ms` is -1 before the first valid fix. Thereafter it measures time since the first observation of the most recently retained valid epoch and saturates at 2147483647 ms. Repeated epochs do not refresh the age. Older files omit both fields. Device and estimator status rows are also eligible for airborne telemetry once per second while the link is available. Recovered suppresses routine telemetry.
 
 Additional command arguments (integers on the wire):
 
@@ -201,6 +244,8 @@ The recorder adds two named records at 10 Hz without changing existing record ID
 | `estimated_state` | `north_mm`, `east_mm`, `down_mm`; `vn_mm_s`, `ve_mm_s`, `vd_mm_s`; `qw_ppm`, `qx_ppm`, `qy_ppm`, `qz_ppm`; `valid`, `origin_set` |
 | `estimator_status` | `samples`, `missed`, `aligned`, `valid`, `replaying`; `baro_accepted`, `mag_accepted`, `gnss_accepted`; combined `rejected`, `invalid`; `inbox_overruns`, `worst_step_us` |
 
+Estimator status counters, estimator timing maxima, and the `roll_control.pwm_timeouts` counter use unsigned 32-bit decimal in new logs. The dashboard also reads the signed representation in earlier files.
+
 Position and velocity use the fixed pad NED frame. Divide quaternion fields by
 1,000,000 to obtain the unit Body-to-NED quaternion, in **X-nose** body axes.
 `valid=0` marks an estimate that is unaligned or has lost IMU continuity; stale
@@ -231,6 +276,24 @@ The offline tool reads full aircraft logs. Its reference origin is the first val
 Full NAV-PVT records expose receiver time, horizontal and vertical accuracy, two-dimensional ground speed, course over ground, course accuracy and position DOP in the dashboard. Those details carry the age of their own sample. The estimates CSV additionally includes receiver fix type, satellite count and GPS time of week. The receiver calendar and accepted laptop UTC are independent clock sources. [u-blox M9 NAV-PVT field definitions](https://content.u-blox.com/sites/default/files/u-blox-M9-SPG-4.04_InterfaceDescription_UBX-21022436.pdf)
 
 The vertical filter tracks MSL height and upward speed. It uses reported GNSS accuracy with lower variance bounds and a pressure-height measurement referenced to an overlapping GNSS fix. The pressure noise assumption is 3 m. The filter restarts after a gap. These are descriptive post-flight estimates, with explicit measurement assumptions and no actuator interface.
+
+### Pressure history without GNSS
+
+Use the `--pressure-only` export to recover measured pressure and changes in barometric height from full recorder logs, including sessions without a valid GNSS fix. For example, from the repository root run
+
+```powershell
+python "State Estimation/reconstruct.py" A0000000.CSV --pressure-only -o pressure-history.csv
+```
+
+The CSV contains one row per valid `ms5611` observation, with its original sequence, uptime, UTC if available, and phase. Only observations with a pressure between 10,000 and 120,000 Pa enter the export. Gaps retain their original duration and contain no interpolated rows.
+
+| CSV field | Interpretation |
+| --- | --- |
+| `pressure_pa`, `temperature_c` | Recorded pressure and sensor temperature. Temperature is empty if missing or outside the supported −40 to 85 °C range. |
+| `first_pressure_pa`, `height_change_from_first_m` | The first usable pressure in the supplied segments sets zero. For pressure P and first pressure P₀, the same approximation as the default replay gives 44330 × [1 − (P/P₀)^0.19029496] metres. Falling pressure produces positive height change. The first sample may occur at any phase. |
+| `recorder_reference_pa`, `recorder_relative_height_m` | The reference recorded on that individual row and the recorder’s height relative to it. Height is empty unless the row contains a usable reference, a relative height and its validity flag. An operator reference change can shift this series. |
+
+The pressure curve reflects both elevation and atmospheric pressure changes. Its zero has no geographic coordinates or known MSL elevation. This format can be opened in a spreadsheet. The original recorder CSV can also be opened in the ground dashboard to inspect the other recorded sensors. A GNSS export with no valid full fixes exits without writing an estimates file and identifies the pressure option when it finds usable samples.
 
 ### Pad-relative replay
 

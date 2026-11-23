@@ -552,6 +552,17 @@ static uint8_t getReportLen(uint8_t reportId)
     return 0;
 }
 
+// Atlas: malformed cargo must not turn old buffer bytes into measurements or
+// command responses. Surface the rejection through the existing protocol event.
+static void badReport(sh2_t *pSh2)
+{
+    sh2AsyncEvent.eventId = SH2_SHTP_EVENT;
+    sh2AsyncEvent.shtpEvent = SH2_SHTP_BAD_FRAGMENT;
+    if (pSh2->eventCallback) {
+        pSh2->eventCallback(pSh2->eventCookie, &sh2AsyncEvent);
+    }
+}
+
 static void sensorhubControlHdlr(void *cookie, uint8_t *payload, uint16_t len, uint32_t timestamp)
 {
     (void)timestamp;  // unused.
@@ -577,9 +588,14 @@ static void sensorhubControlHdlr(void *cookie, uint8_t *payload, uint16_t len, u
         if (reportLen == 0) {
             // An unrecognized report id
             pSh2->unknownReportIds++;
+            badReport(pSh2);
             return;
         }
         else {
+            if (reportLen > len - cursor) {
+                badReport(pSh2);
+                return;
+            }
             // Check for unsolicited initialize response
             if (reportId == SENSORHUB_COMMAND_RESP) {
                 pResp = (CommandResp_t *)(payload+cursor);
@@ -667,7 +683,7 @@ static int opProcess(sh2_t *pSh2, const sh2_Op_t *pOp)
 }
 
 // Produce 64-bit microsecond timestamp for a sensor event
-static uint64_t touSTimestamp(uint32_t hostInt, int32_t referenceDelta, uint16_t delay)
+static uint64_t touSTimestamp(uint32_t hostInt, int64_t referenceDelta, uint16_t delay)
 {
     static uint32_t lastHostInt = 0;
     static uint32_t rollovers = 0;
@@ -680,7 +696,10 @@ static uint64_t touSTimestamp(uint32_t hostInt, int32_t referenceDelta, uint16_t
     lastHostInt = hostInt;
     
     timestamp = ((uint64_t)rollovers << 32);
-    timestamp += hostInt + (referenceDelta + delay) * 100;
+    timestamp += hostInt;
+    int64_t offset = (referenceDelta + delay) * 100;
+    if (offset < 0 && (uint64_t)(-offset) > timestamp) return 0;
+    timestamp = offset < 0 ? timestamp - (uint64_t)(-offset) : timestamp + (uint64_t)offset;
 
     return timestamp;
 }
@@ -690,7 +709,7 @@ static void sensorhubInputHdlr(sh2_t *pSh2, uint8_t *payload, uint16_t len, uint
     sh2_SensorEvent_t event;
     uint16_t cursor = 0;
 
-    int32_t referenceDelta = 0;
+    int64_t referenceDelta = 0;
 
     while (cursor < len) {
         // Get next report id
@@ -701,14 +720,19 @@ static void sensorhubInputHdlr(sh2_t *pSh2, uint8_t *payload, uint16_t len, uint
         if (reportLen == 0) {
             // An unrecognized report id
             pSh2->unknownReportIds++;
+            badReport(pSh2);
             return;
         }
         else {
+            if (reportLen > len - cursor) {
+                badReport(pSh2);
+                return;
+            }
             if (reportId == SENSORHUB_BASE_TIMESTAMP_REF) {
                 const BaseTimestampRef_t *rpt = (const BaseTimestampRef_t *)(payload+cursor);
                 
                 // store base timestamp reference
-                referenceDelta = -rpt->timebase;
+                referenceDelta = -(int64_t)rpt->timebase;
             }
             else if (reportId == SENSORHUB_TIMESTAMP_REBASE) {
                 const TimestampRebase_t *rpt = (const TimestampRebase_t *)(payload+cursor);
@@ -720,6 +744,11 @@ static void sensorhubInputHdlr(sh2_t *pSh2, uint8_t *payload, uint16_t len, uint
                 opRx(pSh2, payload+cursor, reportLen);
             }
             else {
+                if (reportId > SH2_MAX_SENSOR_ID || reportLen < 4 ||
+                    reportLen > sizeof event.report) {
+                    badReport(pSh2);
+                    return;
+                }
                 // Sensor event.  Call callback
                 uint8_t *pReport = payload+cursor;
                 uint16_t delay = ((pReport[2] & 0xFC) << 6) + pReport[3];
@@ -763,6 +792,11 @@ static void sensorhubInputGyroRvHdlr(void *cookie, uint8_t *payload, uint16_t le
     uint8_t reportLen = getReportLen(reportId);
 
     while (cursor < len) {
+        if (reportLen > len - cursor) {
+            badReport(pSh2);
+            return;
+        }
+        event.delay_uS = 0;
         event.timestamp_uS = timestamp;
         event.reportId = reportId;
         memcpy(event.report, payload+cursor, reportLen);

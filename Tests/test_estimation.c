@@ -186,10 +186,11 @@ static void update_reference(void) {
     init_filter(&f); backup=f;
     CHECK(eskf_baro(&f,50000)==ESKF_REJECTED); same_estimate(&f,&backup,0);
     CHECK(eskf_baro(&f,NAN)==ESKF_INVALID); same_estimate(&f,&backup,0);
-    CHECK(eskf_baro(&f,101300)==ESKF_OK); float correction=f.x.p[2];
-    f=backup; f.x.v[0]=300;
     CHECK(eskf_baro(&f,101300)==ESKF_OK);
-    CHECK(fabsf(f.x.p[2])<fabsf(correction)/10.0f && f.x.p[2]<0);
+    f=backup; f.x.v[0]=300;
+    backup=f;
+    CHECK(eskf_baro(&f,101300)==ESKF_REJECTED && f.baro_guard.blocked);
+    same_estimate(&f,&backup,0);
     init_filter(&f);
     const float p[3]={1,2,3}, v[3]={0.1f,0.2f,0.3f}, var[6]={4,4,4,1,1,1};
     CHECK(eskf_gnss(&f,p,v,var)==ESKF_OK);
@@ -206,6 +207,95 @@ static void update_reference(void) {
 static void init_navigation(Navigation *n, uint32_t us) {
     EskfConfig c; eskf_default_config(&c); CHECK(nav_init(n,&c)); init_filter(&n->filter);
     CHECK(nav_start(n,us)==ESKF_OK);
+}
+static void pressure_quarantine(void) {
+    BaroGuard g={0};
+    CHECK(baro_guard_step(&g,219.0f,0.02f));
+    CHECK(!baro_guard_step(&g,220.0f,0.02f));
+    for (unsigned i=0;i<20;i++) CHECK(!baro_guard_step(&g,200.0f,0.1f));
+    for (unsigned i=0;i<9;i++) CHECK(!baro_guard_step(&g,180.0f,0.1f));
+    CHECK(!baro_guard_step(&g,181.0f,0.01f) && g.clear_s==0.0f);
+    for (unsigned i=0;i<9;i++) CHECK(!baro_guard_step(&g,180.0f,0.1f));
+    CHECK(baro_guard_step(&g,180.0f,0.1f));
+    CHECK(!baro_guard_step(&g,NAN,0.02f));
+    for (unsigned i=0;i<100;i++) CHECK(!baro_guard_step(&g,0.0f,0.0f));
+    CHECK(!baro_guard_step(&g,0.0f,0.3f) && g.clear_s==0.0f);
+    CHECK(!baro_guard_step(&g,0.0f,NAN));
+    CHECK(!baro_guard_step(&g,-1.0f,0.01f));
+    /* Pressure spikes and sustained offsets cannot move x/P while quarantined,
+     * including supersonic horizontal motion with zero vertical velocity. */
+    const float speeds[]={220.0f,300.0f,450.0f,700.0f};
+    const float pressures[]={10000.0f,60000.0f,101300.0f,110000.0f,120000.0f};
+    for (unsigned i=0;i<4;i++) {
+        init_filter(&f); f.x.v[0]=speeds[i]; backup=f;
+        for (unsigned j=0;j<5;j++) {
+            CHECK(eskf_baro(&f,pressures[j])==ESKF_REJECTED);
+            same_estimate(&f,&backup,0);
+        }
+        CHECK(f.baro_guard.blocked);
+    }
+    init_filter(&f); f.x.v[0]=219.95f;
+    EskfImu accelerating=rest; accelerating.lsm[0]=100.0f;
+    CHECK(eskf_predict(&f,&accelerating)==ESKF_OK && f.baro_guard.blocked);
+    f.x.v[0]=180.0f;
+    for (unsigned i=0;i<999;i++) CHECK(eskf_predict(&f,&rest)==ESKF_OK && f.baro_guard.blocked);
+    /* Floating-point accumulation may delay clearance by a tick, never advance it. */
+    for (unsigned i=0;i<3;i++) CHECK(eskf_predict(&f,&rest)==ESKF_OK);
+    CHECK(!f.baro_guard.blocked && eskf_baro(&f,101325)==ESKF_OK);
+    init_filter(&f); f.config.gate_gnss=1e9f;
+    const float p[3]={0}, v[3]={400,0,0}, variance[6]={1,1,1,0.001f,0.001f,0.001f};
+    CHECK(eskf_gnss(&f,p,v,variance)==ESKF_OK && f.baro_guard.blocked);
+}
+static void quarantine_replay(void) {
+    init_navigation(&immediate,1000u); init_navigation(&delayed,1000u);
+    immediate.filter.config.gate_gnss=delayed.filter.config.gate_gnss=1e9f;
+    immediate.filter.x.v[0]=delayed.filter.x.v[0]=219.0f;
+    immediate.history[0].estimate.x=immediate.filter.x;
+    delayed.history[0].estimate.x=delayed.filter.x;
+    EskfImu accelerating=rest; accelerating.lsm[0]=100.0f;
+    for (unsigned i=1;i<=30;i++) {
+        CHECK(nav_predict(&immediate,1000u+i*1000u,&accelerating)==ESKF_OK);
+        CHECK(nav_predict(&delayed,1000u+i*1000u,&accelerating)==ESKF_OK);
+        if (i>20) {
+            CHECK(nav_baro(&delayed,101300)==ESKF_REJECTED);
+            CHECK(!delayed.history[delayed.head].observations[0].pressure_trusted);
+        }
+    }
+    const float p[3]={0}, v[3]={190,0,0}, variance[6]={1,1,1,0.0001f,0.0001f,0.0001f};
+    CHECK(nav_gnss_begin(&immediate,1000,p,v,variance)==ESKF_OK);
+    CHECK(nav_gnss_begin(&delayed,1000,p,v,variance)==ESKF_OK);
+    CHECK(!delayed.replay.baro_guard.blocked); /* Corrected trajectory stays below the block speed. */
+    CHECK(nav_replay_advance(&immediate,64)==ESKF_OK);
+    CHECK(nav_replay_advance(&delayed,64)==ESKF_OK);
+    same_estimate(&immediate.filter,&delayed.filter,0);
+    CHECK(delayed.filter.baro_guard.blocked); /* Commit cannot erase the live quarantine. */
+    init_navigation(&delayed,1000);
+    delayed.filter.baro_guard=(BaroGuard){.blocked=true,.clear_s=0.5f};
+    delayed.history[0].estimate.baro_guard=delayed.filter.baro_guard;
+    CHECK(nav_predict(&delayed,2000,&rest)==ESKF_OK);
+    const float zero[3]={0};
+    CHECK(nav_gnss_begin(&delayed,1000,zero,zero,variance)==ESKF_OK);
+    near(delayed.replay.baro_guard.clear_s,0.5,1e-7);
+    CHECK(nav_replay_advance(&delayed,64)==ESKF_OK);
+    near(delayed.filter.baro_guard.clear_s,0.501,1e-7);
+    /* Observer-origin exclusions survive even when ESKF speed itself is low. */
+    init_navigation(&immediate,1000); init_navigation(&delayed,1000);
+    for (unsigned i=1;i<=20;i++) {
+        CHECK(nav_predict(&immediate,1000u+i*1000u,&rest)==ESKF_OK);
+        CHECK(nav_predict(&delayed,1000u+i*1000u,&rest)==ESKF_OK);
+        if (i%5==0) {
+            backup=delayed.filter;
+            CHECK(nav_baro_qualified(&delayed,101300,false)==ESKF_REJECTED);
+            same_estimate(&delayed.filter,&backup,0);
+            CHECK(!delayed.filter.baro_guard.blocked);
+            CHECK(!delayed.history[delayed.head].observations[0].pressure_trusted);
+        }
+    }
+    CHECK(nav_gnss_begin(&immediate,1000,zero,zero,variance)==ESKF_OK);
+    CHECK(nav_gnss_begin(&delayed,1000,zero,zero,variance)==ESKF_OK);
+    CHECK(nav_replay_advance(&immediate,64)==ESKF_OK);
+    CHECK(nav_replay_advance(&delayed,64)==ESKF_OK);
+    same_estimate(&immediate.filter,&delayed.filter,0);
 }
 static void coupled_gnss_reference(void) {
     init_filter(&f);
@@ -325,11 +415,32 @@ static void pvt_inputs(void) {
     /* A queued packet that completed before the current PPS cannot label it. */
     NavTime unanchored={0};
     CHECK(!nav_time_anchor(&unanchored,pvt,pps+32000000u,pps+31030000u));
+    NavTime recent={0};
+    put(pvt,0); CHECK(nav_time_anchor(&recent,pvt,0,30000));
+    put(pvt,700000); CHECK(!nav_time_anchor(&recent,pvt,0,30000));
+    CHECK(!recent.candidate && recent.itow_ms==0);
+    put(pvt,701000); CHECK(!nav_time_anchor(&recent,pvt,1000000,1030000));
+    CHECK(!recent.candidate && recent.itow_ms==0); /* Huge GPS jump cannot bypass fresh-anchor protection. */
+    /* Long outage recovery requires two fresh, coherent forward PPS labels. */
+    put(pvt,700000); CHECK(!nav_time_anchor(&c,pvt,pps+701000000u,pps+701030000u));
+    CHECK(c.candidate && c.itow_ms==30000u);
+    CHECK(!nav_time_epoch(&c,700000,pps+701030000u,&epoch));
+    put(pvt,701000); CHECK(nav_time_anchor(&c,pvt,pps+702000000u,pps+702030000u));
+    CHECK(!c.candidate && nav_time_epoch(&c,701000,pps+702030000u,&epoch));
+    CHECK(epoch==pps+702000000u);
+    /* Receiver-time discontinuity, backwards replay and duplicate PPS cannot
+     * masquerade as the second qualifying anchor. */
+    put(pvt,1400000); CHECK(!nav_time_anchor(&c,pvt,pps+1401000000u,pps+1401030000u));
+    put(pvt,1401000); CHECK(!nav_time_anchor(&c,pvt,pps+1401000000u,pps+1401030000u));
+    put(pvt,700000); CHECK(!nav_time_anchor(&c,pvt,pps+1402000000u,pps+1402030000u));
+    CHECK(!c.candidate && c.itow_ms==701000u);
     EskfImu u={0}; const int32_t raw[3]={1,2,3}; nav_lsm_body(raw,raw,&u);
     CHECK(u.gyro[0]>0 && u.gyro[1]<0 && u.gyro[2]<0);
     nav_adxl_body(raw,v); CHECK(v[0]<0 && v[1]>0 && v[2]<0);
     const int32_t mag[3]={131073,131074,131075}; nav_mmc_body(mag,v);
     near(v[0],-200.0/16384,1e-8); near(v[1],-100.0/16384,1e-8);
+    const int32_t corrupt_mag[3]={INT32_MIN,INT32_MAX,0}; nav_mmc_body(corrupt_mag,v);
+    CHECK(isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]));
 }
 static void endurance(void) {
     init_filter(&f);
@@ -386,7 +497,7 @@ static void flight_envelope(void) {
         }
         if (i%19==0) {
             float pressure=101325.0f*expf(-(float)height*ESKF_GRAVITY/(287.05f*288.15f));
-            CHECK(eskf_baro(&f,pressure)==ESKF_OK);
+            CHECK(eskf_baro(&f,pressure)==(f.baro_guard.blocked ? ESKF_REJECTED : ESKF_OK));
         }
         if (i%96==0 && (t<8 || t>12)) {
             float p[3]={0,0,-(float)height},v[3]={0,0,-(float)speed};
@@ -399,7 +510,8 @@ static void flight_envelope(void) {
 }
 int main(void) {
     alignment(); prediction_reference(); handoff(); update_reference(); coupled_gnss_reference();
-    magnetic_jacobian(); replay(); pvt_inputs(); geodesy_reference(); endurance(); flight_envelope();
+    magnetic_jacobian(); replay(); pressure_quarantine(); quarantine_replay();
+    pvt_inputs(); geodesy_reference(); endurance(); flight_envelope();
     printf("ESKF numerical, alignment, handoff, replay and PPS checks passed; Navigation=%zu bytes\n",sizeof(Navigation));
     return 0;
 }

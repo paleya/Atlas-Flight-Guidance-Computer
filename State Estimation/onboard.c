@@ -25,13 +25,15 @@ static float high_g[3], magnetic[3], pressure_pa, temperature_k;
 static uint32_t high_g_us, magnetic_us, pressure_us;
 static bool have_high_g, have_magnetic, have_pressure, magnetic_pending, fault;
 static bool bench_alignment;
+static uint32_t previous_imu_us;
+static bool have_imu_time;
 typedef struct {
     uint8_t pvt[92];
     uint32_t arrival_us, pps_us;
     bool have_pps, pending;
 } FixMailbox;
 static FixMailbox fixes;
-static struct { int32_t pa, centi_c; uint32_t us; bool pending; } pressures;
+static struct { int32_t pa, centi_c; uint32_t us; bool pending, raw_valid, trusted; } pressures;
 
 void estimator_init(void) {
     bench_alignment=false;
@@ -45,6 +47,7 @@ void estimator_init(void) {
     nav_init(&navigation,&config);
     origin=(NavOrigin){0}; clock_anchor=(NavTime){0}; status=(EstimatorStatus){0};
     have_high_g=have_magnetic=have_pressure=magnetic_pending=fault=false;
+    previous_imu_us=0; have_imu_time=false;
     taskENTER_CRITICAL();
     fixes=(FixMailbox){0}; pressures.pending=false;
     gnss.pending=false;
@@ -66,6 +69,10 @@ void estimator_pressure(const Record *r, uint32_t us) {
     taskENTER_CRITICAL();
     if (pressures.pending) status.inbox_overruns++;
     pressures.pa=r->value[2]; pressures.centi_c=r->value[3]; pressures.us=us; pressures.pending=true;
+    /* Acquisition validity is separate from the last observer trust state. A
+       duplicate/rejected raw sample must not inherit an older qualification. */
+    pressures.raw_valid=r->value[6]==1;
+    pressures.trusted=pressures.raw_valid && r->value[9]==1;
     taskEXIT_CRITICAL();
 }
 void estimator_pvt(const uint8_t pvt[92], uint32_t arrival, uint32_t pps, bool have_pps) {
@@ -84,7 +91,7 @@ void estimator_gap(uint32_t missed) {
     taskENTER_CRITICAL();
     output_status.missed_samples=status.missed_samples;
     if (fault) output_status.valid=false;
-    if (fault) control_sample.valid=false;
+    if (fault) { control_sample.valid=false; control_sample.faulted=true; }
     taskEXIT_CRITICAL();
 }
 void estimator_timing(uint32_t elapsed) {
@@ -101,18 +108,31 @@ static void result(unsigned sensor, EskfResult r) {
     else status.invalid[sensor]++;
 }
 void estimator_step(const Record *raw, uint32_t us, Phase phase) {
+    /* Independently enforce acquisition cadence, including before alignment.
+     * Repeated, reordered and delayed samples cannot accumulate a stationary
+     * alignment or bridge an unobserved flight interval. */
+    uint32_t elapsed=us-previous_imu_us;
+    bool raw_valid=raw->kind==IMU;
+    for (unsigned i=1;i<=3;i++)
+        raw_valid=raw_valid && raw->value[i]>INT16_MIN && raw->value[i]<INT16_MAX;
+    if (!raw_valid || (have_imu_time && (elapsed<500u || elapsed>1500u))) {
+        if (navigation.filter.aligned) fault=true;
+        else navigation.alignment=(EskfAlignment){0};
+    }
+    previous_imu_us=us; have_imu_time=true;
     EskfImu imu={0}; nav_lsm_body(&raw->value[1],&raw->value[4],&imu);
     /* ADXL is read just after this IMU edge on the shared motion task. */
     int32_t high_g_age=(int32_t)(us-high_g_us);
     imu.adxl_valid=have_high_g && high_g_age>=-1000 && high_g_age<=2000;
     memcpy(imu.adxl,high_g,sizeof high_g);
-    bool pressure_pending;
+    bool pressure_pending, pressure_trusted=false;
     FixMailbox fix={0};
     taskENTER_CRITICAL();
     pressure_pending=pressures.pending;
     if (pressure_pending) {
         pressure_pa=(float)pressures.pa; temperature_k=273.15f+(float)pressures.centi_c*0.01f;
-        pressure_us=pressures.us; have_pressure=true; pressures.pending=false;
+        pressure_trusted=pressures.trusted;
+        pressure_us=pressures.us; have_pressure=pressures.raw_valid; pressures.pending=false;
     }
     /* Keep the next GNSS packet pending until the previous replay commits. */
     if (fixes.pending && !navigation.replay_active && !gnss.pending) { fix=fixes; fixes.pending=false; }
@@ -125,7 +145,7 @@ void estimator_step(const Record *raw, uint32_t us, Phase phase) {
         if (fix.have_pps) nav_time_anchor(&clock_anchor,fix.pvt,fix.pps_us,fix.arrival_us);
     }
     if (!navigation.filter.aligned) {
-        if (pad || (bench_alignment && phase==CALIBRATION)) {
+        if (raw_valid && (pad || (bench_alignment && phase==CALIBRATION))) {
             bool references=have_magnetic && have_pressure && us-magnetic_us<100000u && us-pressure_us<200000u;
             EskfResult r=eskf_align(&navigation.filter,&navigation.alignment,&imu,
                                     references ? magnetic : NULL,pressure_pa,temperature_k);
@@ -141,7 +161,7 @@ void estimator_step(const Record *raw, uint32_t us, Phase phase) {
         EskfResult r=nav_predict(&navigation,us,&imu);
         if (r!=ESKF_OK) fault=true;
         if (!fault && pressure_pending) {
-            if (us-pressure_us<=100000u) result(0,nav_baro(&navigation,pressure_pa));
+            if (us-pressure_us<=100000u) result(0,nav_baro_qualified(&navigation,pressure_pa,pressure_trusted));
             else status.invalid[0]++;
         }
         if (!fault && magnetic_pending) {
@@ -170,7 +190,7 @@ void estimator_step(const Record *raw, uint32_t us, Phase phase) {
     control_sample=(EstimatorControlSample){.state=output_state,.motion=kinematics,.time_us=us,
         .gyro_x_rad_s=imu.gyro[0],
         .axial_specific_force=(navigation.filter.high_g ? imu.adxl[0] : imu.lsm[0])-output_state.ba[0],
-        .valid=status.valid,.have_pad_msl=origin.valid,.pad_msl_m=pad_msl_m};
+        .valid=status.valid,.have_pad_msl=origin.valid,.pad_msl_m=pad_msl_m,.faulted=fault};
     taskEXIT_CRITICAL();
 }
 bool estimator_initial_state(const int32_t values[6]) {

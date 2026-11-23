@@ -14,6 +14,12 @@ bool modem_byte(ModemStatusReader *r, uint8_t b, bool *ready, int32_t fields[7])
     p[r->used++] = b;
     bool v2 = p[0] == 0xfd;
     if (r->used == 2) {
+        /* Only RADIO_STATUS is accepted. Reject impossible lengths now so a
+         * corrupted modem header cannot swallow the next transparent frame. */
+        if (!p[1] || p[1] > 9 || (!v2 && p[1] != 9)) {
+            r->used = 0;
+            return true;
+        }
         r->total = p[1] + (v2 ? 12u : 8u);
     }
     if (v2 && r->used == 3 && (p[2] & 1)) {

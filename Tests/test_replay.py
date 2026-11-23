@@ -42,6 +42,26 @@ class Reconstruction(unittest.TestCase):
         self.assertAlmostEqual(out[1]["acceleration_east_m_s2"],1)
         self.assertNotIn("acceleration_east_m_s2",out[-1])
         self.assertAlmostEqual(out[1]["velocity_azimuth_deg"],90)
+        self.assertEqual([r["gnss_segment"] for r in out], [0, 0, 1])
+
+    def test_receiver_and_recorder_time_breaks(self):
+        rows = [self.sample(0, 1000), self.sample(100, 5000), self.sample(200, 4900),
+                self.sample(4000, 5000), self.sample(4100, 5100), self.sample(4200, 5200)]
+        output = list(postflight.reconstruct(rows))
+        self.assertEqual([int(r["uptime_ms"]) for r in output], [0, 100, 4100, 4200])
+        self.assertEqual([r["gnss_segment"] for r in output], [0, 1, 2, 2])
+        self.assertEqual(["acceleration_east_m_s2" in r for r in output],
+                         [False, False, False, True])
+
+        def dated(row, day):
+            raw = bytearray.fromhex(row["measurements"].split("=")[1])
+            struct.pack_into("<HBB", raw, 4, 2026, 11, day)
+            raw[11] = 1
+            return {**row, "measurements": "pvt_hex=" + raw.hex()}
+        rows = [dated(self.sample(i * 100, i * 100), day) for i, day in enumerate([7, 14, 13])]
+        output = list(postflight.reconstruct(rows))
+        self.assertEqual([r["gnss_segment"] for r in output], [0, 1])
+        self.assertTrue(all("acceleration_east_m_s2" not in r for r in output))
 
     def test_invalid_fix(self):
         out = list(postflight.reconstruct([self.sample(0,1000),
@@ -68,6 +88,9 @@ class Reconstruction(unittest.TestCase):
             return {**row, "measurements": "pvt_hex=" + raw.hex()}
         rows = [self.sample(0, 0), dated(1000, 20), dated(6000, 20), dated(604800000, 27)]
         self.assertEqual([int(r["uptime_ms"]) for r in postflight.reconstruct(rows)], [0, 604800000])
+        # A corrupt calendar jump cannot make a frozen fix fresh in milliseconds.
+        self.assertEqual([int(r["uptime_ms"]) for r in postflight.reconstruct(
+            [dated(0, 20), dated(100, 27), dated(200, 27)])], [0])
 
     def test_receiver_payload_wins_and_invalid_conflicts_are_counted(self):
         good, bad = self.sample(0, 1000), self.sample(1000, 2000, valid=False)
@@ -91,6 +114,17 @@ class Reconstruction(unittest.TestCase):
             self.assertIn("GNSS summary discrepancies: 1", run.stderr)
             self.assertFalse(destination.exists())
 
+    def test_oversized_physical_line_is_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, destination = Path(tmp) / "oversized.csv", Path(tmp) / "out.csv"
+            source.write_text(",".join(postflight.INPUT_COLUMNS) + "\n" +
+                              "x" * (postflight.MAX_RECORD_CHARS + 1) + "\n")
+            run = subprocess.run([sys.executable, "-B", postflight.__file__, str(source), "-o", str(destination)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("recorder row exceeds", run.stderr)
+            self.assertFalse(destination.exists())
+
     def test_malformed_fix_breaks_the_derivative(self):
         short = {**self.sample(1000, 2000), "measurements": "pvt_hex=01"}
         for bad in (short, self.sample(1000, 604800000)):
@@ -99,6 +133,22 @@ class Reconstruction(unittest.TestCase):
                     self.sample(0, 1000), bad, self.sample(2000, 3000)]))
                 self.assertEqual(len(output), 2)
                 self.assertNotIn("acceleration_east_m_s2", output[-1])
+
+    def test_duplicate_measurement_fields(self):
+        first, middle, last = [self.sample(i * 100, i * 100) for i in range(3)]
+        for duplicate in (self.sample(100, 110)["measurements"], "sv=11 sv=10"):
+            with self.subTest(duplicate=duplicate):
+                damaged = {**middle, "measurements": middle["measurements"] + " " + duplicate}
+                rows = list(postflight.reconstruct([first, damaged, last]))
+                self.assertEqual([r["gnss_segment"] for r in rows], [0, 1])
+                self.assertNotIn("acceleration_east_m_s2", rows[-1])
+
+        reference = {**first, "record": "ms5611", "measurements": "pressure_pa=100000"}
+        valid = {**last, "record": "ms5611", "measurements": "pressure_pa=99990"}
+        damaged = {**middle, "record": "ms5611", "measurements": "pressure_pa=99990 pressure_pa=90000"}
+        baseline = list(postflight.reconstruct([reference, first, middle, valid, last]))
+        self.assertEqual(list(postflight.reconstruct([reference, first, damaged, middle, valid, last])),
+                         baseline)
 
     def test_retry_segment_overlap(self):
         def segment(name, rows, tail=""):
@@ -130,6 +180,38 @@ class Reconstruction(unittest.TestCase):
             with self.subTest(different=different), self.assertRaises(ValueError):
                 list(postflight.read_segments([*paths, segment("conflict.csv", [different])]))
 
+    def test_damaged_csv_through_exporter(self):
+        rows = [self.sample(i * 100, i * 100) for i in range(3)]
+        lines = [",".join(r.values()) for r in rows]
+        header = ",".join(postflight.INPUT_COLUMNS)
+        prefix, _ = lines[1].rsplit(",", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "card.csv"
+            destination = Path(tmp) / "output.csv"
+            bad_sequence = {**rows[1], "sequence": "bad"}
+            bad_time = {**rows[1], "uptime_ms": ""}
+            for damaged in (prefix, prefix + ",", lines[1] + ",unexpected",
+                            ",".join(bad_sequence.values()), ",".join(bad_time.values())):
+                with self.subTest(damaged=damaged):
+                    source.write_text("\n".join([header, lines[0], damaged, lines[2], ""]))
+                    result = list(postflight.reconstruct(postflight.read_segments([source])))
+                    self.assertEqual([r["uptime_ms"] for r in result], ["0", "200"])
+                    self.assertEqual([r["gnss_segment"] for r in result], [0, 1])
+                    self.assertNotIn("acceleration_east_m_s2", result[1])
+                    self.assertEqual(result[1]["height_sigma_m"], 2)
+            source.write_text("\n".join([header, lines[0], prefix + ',"unterminated', lines[2], ""]))
+            run = subprocess.run([sys.executable, "-B", postflight.__file__, str(source), "-o", str(destination)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("card.csv line 3", run.stderr)
+            self.assertFalse(destination.exists())
+
+            for uptime in (-1, 1 << 64):
+                row = {**rows[0], "uptime_ms": str(uptime)}
+                source.write_text("\n".join([header, ",".join(row.values()), ""]))
+                with self.subTest(uptime=uptime), self.assertRaisesRegex(ValueError, "uint64"):
+                    list(postflight.read_segments([source]))
+
     def test_fixture(self):
         out = list(postflight.reconstruct(postflight.read_segments([ROOT/"Tests"/"synthetic-bench.csv"])))
         self.assertGreaterEqual(len(out),4)
@@ -140,6 +222,71 @@ class Reconstruction(unittest.TestCase):
         self.assertAlmostEqual(out[-1]["course_deg"], 37.12)
         self.assertAlmostEqual(out[-1]["course_accuracy_deg"], 2.0)
         self.assertAlmostEqual(out[-1]["pdop"], 1.11)
+
+    def test_pressure_only_without_valid_gnss(self):
+        def pressure(ms, data):
+            return {**self.sample(ms, 0), "record": "ms5611", "measurements": data}
+        records = [
+            pressure(0, "pressure_pa=0"),
+            pressure(1, "pressure_pa=100000 temp_centi_c=2000 reference_pa=100010 relative_valid=1 relative_mm=842"),
+            self.sample(2, 0, valid=False),
+            pressure(5, "pressure_pa=99900 pressure_pa=90000"),
+            pressure(6, "pressure_pa=10_000"),
+            pressure(7, "pressure_pa=+10000"),
+            pressure(4000, "pressure_pa=99000 temp_centi_c=-1_25 reference_pa=100010 relative_valid=0 relative_mm=123"),
+            {**pressure(4001, "pressure_pa=101000 temp_centi_c=-125 relative_valid=1 relative_mm=123"),
+             "utc_ms": "1795132804001", "phase": "landed"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log, out = Path(tmp) / "pressure.csv", Path(tmp) / "out.csv"
+            with log.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=postflight.INPUT_COLUMNS)
+                writer.writeheader()
+                writer.writerows(records)
+            command = [sys.executable, "-B", "-S", postflight.__file__, str(log), "-o", str(out)]
+            failed = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn("--pressure-only", failed.stderr)
+            self.assertIn("3 recorded pressure sample", failed.stderr)
+            self.assertFalse(out.exists())
+            success = subprocess.run([*command, "--pressure-only"], capture_output=True, text=True, check=True)
+            self.assertIn("3 pressure samples", success.stdout)
+            with out.open(newline="") as stream:
+                reader = csv.DictReader(stream)
+                self.assertEqual(reader.fieldnames, postflight.PRESSURE_OUTPUT)
+                self.assertTrue({"lat_deg", "lon_deg", "msl_m", "velocity_up_m_s"}.isdisjoint(reader.fieldnames))
+                first, second, third = list(reader)
+            self.assertEqual([first["uptime_ms"], second["uptime_ms"], third["uptime_ms"]], ["1", "4000", "4001"])
+            self.assertEqual((third["utc_ms"], third["phase"]), ("1795132804001", "landed"))
+            self.assertEqual(first["first_pressure_pa"], third["first_pressure_pa"])
+            self.assertEqual(float(first["height_change_from_first_m"]), 0)
+            self.assertAlmostEqual(float(second["height_change_from_first_m"]), 44330 * (1 - 0.99**0.19029496))
+            self.assertLess(float(third["height_change_from_first_m"]), 0)
+            self.assertEqual((first["temperature_c"], third["temperature_c"]), ("20.0", "-1.25"))
+            self.assertEqual((first["recorder_relative_height_m"], second["recorder_reference_pa"]), ("0.842", "100010"))
+            self.assertEqual(second["temperature_c"], "")
+            self.assertEqual(second["recorder_relative_height_m"], "")
+            self.assertEqual(third["recorder_reference_pa"], "")
+            self.assertEqual(third["recorder_relative_height_m"], "")
+
+            before = out.read_bytes()
+            existing = subprocess.run([*command, "--pressure-only"], capture_output=True, text=True)
+            self.assertEqual(existing.returncode, 2)
+            self.assertEqual(out.read_bytes(), before)
+
+    def test_pressure_only_no_usable_pressure_and_incompatible_modes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log, out = Path(tmp) / "events.csv", Path(tmp) / "out.csv"
+            log.write_text(",".join(postflight.INPUT_COLUMNS) + "\n1,0,,landed,ms5611,pressure_pa=9999\n")
+            command = [sys.executable, "-B", "-S", postflight.__file__, str(log), "-o", str(out), "--pressure-only"]
+            failed = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(failed.returncode, 2)
+            self.assertIn("No valid MS5611 pressure", failed.stderr)
+            self.assertFalse(out.exists())
+            conflict = subprocess.run([*command, "--pad-ned"], capture_output=True, text=True)
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("not allowed with argument", conflict.stderr)
+            self.assertFalse(out.exists())
 
 @unittest.skipIf(np is None, "optional pad-relative replay needs NumPy and SciPy")
 class PadReplay(unittest.TestCase):

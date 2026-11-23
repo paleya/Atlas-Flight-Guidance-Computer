@@ -52,6 +52,8 @@ bool observer_pad(Observer *o) {
     o->phase = ON_PAD;
     o->votes = 0;
     o->candidate=o->trends_valid=o->have_pad_gnss=false;
+    o->nav_seen=o->tilt_over=o->tilt_candidate=o->seen_upward=false;
+    o->descent_epochs=0;
     return true;
 }
 bool observer_recover(Observer *o) {
@@ -115,95 +117,180 @@ static bool landed(Observer *o, uint64_t t, double h, const Record *imu, const R
     }
     return t - o->since_ms >= 20000;
 }
+/* Cache navigation evidence by epoch, not packet arrival. Repeated packets must
+ * not create independent votes or refresh a frozen receiver's age. */
+static bool navigation_evidence(Observer *o,const Record *fix,uint64_t t) {
+    if (!recent(fix,GNSS,t,300) || !gnss_fix_3d(fix->pvt) ||
+        !read_u32le(fix->pvt+40) || !read_u32le(fix->pvt+44) || !read_u32le(fix->pvt+68) ||
+        read_u32le(fix->pvt+40)>5000u || read_u32le(fix->pvt+44)>8000u ||
+        read_u32le(fix->pvt+68)>1000u) { o->descent_epochs=0; return false; }
+    uint32_t tow=read_u32le(fix->pvt);
+    if (tow>=604800000u) { o->descent_epochs=0; return false; }
+    if (o->nav_seen && tow==o->nav_tow) {
+        if (t-o->nav_epoch_ms>300u) { o->descent_epochs=0; return false; }
+        return true;
+    }
+    uint32_t step=(tow+604800000u-o->nav_tow)%604800000u;
+    if (o->nav_seen && step>302400000u) { o->descent_epochs=0; return false; }
+    if (!o->nav_seen || step>1000u) o->descent_epochs=0;
+    float h=(float)(int32_t)read_u32le(fix->pvt+36)*0.001f;
+    float vd=(float)(int32_t)read_u32le(fix->pvt+56)*0.001f;
+    float accuracy=fmaxf(0.5f,(float)read_u32le(fix->pvt+44)*0.001f);
+    float speed_accuracy=fmaxf(0.1f,(float)read_u32le(fix->pvt+68)*0.001f);
+    if (o->nav_seen && step<=1000u) {
+        float seconds=(float)step*0.001f;
+        float expected=-0.5f*(vd+o->nav_vd)*seconds;
+        float allowance=fmaxf(3.0f,3.0f*(accuracy+o->nav_accuracy))+15.0f*seconds*seconds;
+        if (fabsf((h-o->nav_height)-expected)>allowance) { o->descent_epochs=0; return false; }
+    }
+    if (!o->nav_seen || step>1000u) {
+        /* After a receiver outage, establish a new peak; old altitude evidence
+         * cannot certify a new trajectory after an unobserved interval. */
+        o->gnss_peak_m=h; o->gnss_peak_lower_m=h-2.0f*accuracy;
+    }
+    o->nav_seen=true; o->nav_tow=tow; o->nav_epoch_ms=fix->uptime_ms;
+    o->nav_height=h; o->nav_vd=vd; o->nav_accuracy=accuracy; o->nav_speed_accuracy=speed_accuracy;
+    o->gnss_peak_m=fmaxf(o->gnss_peak_m,h);
+    o->gnss_peak_lower_m=fmaxf(o->gnss_peak_lower_m,h-2.0f*accuracy);
+    /* Start the observation window on confidence-positive vertical velocity.
+     * Position must subsequently prove a fall from both this window and peak;
+     * spending the same position uncertainty twice in sequence adds delay but
+     * no independent evidence. Rising/static positions cannot satisfy it. */
+    bool velocity_descent=vd>fmaxf(0.5f,2.0f*speed_accuracy);
+    if (!velocity_descent) o->descent_epochs=0;
+    else {
+        if (!o->descent_epochs) {
+            o->descent_first_ms=t; o->descent_first_height=h; o->descent_first_accuracy=accuracy;
+        }
+        if (o->descent_epochs<1000000u) o->descent_epochs++;
+    }
+    return true;
+}
+static bool airborne_phase(Phase p) {
+    return p==BOOST || p==COAST || p==ASCENT || p==APOGEE || p==DESCENT;
+}
 bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, const Record *gnss) {
-    if (o->have_sample && t <= o->last_ms) {
-        return false;
-    }
-    if (p < 10000 || p > 120000 || (o->have_sample && t - o->last_ms > 1500)) {
-        o->votes = o->pressure_count = o->pressure_index = 0;
-        o->landing_window = false;
-        if (p < 10000 || p > 120000) return false;
-    }
-    if (!o->reference_pa) {
-        o->reference_pa = p;
-    }
-    o->pressures[o->pressure_index] = p;
-    o->pressure_index = (o->pressure_index + 1) % 3;
-    if (o->pressure_count < 3) o->pressure_count++;
-    o->have_sample = true;
-    o->last_ms = t;
-    o->relative_m = height(p, o->reference_pa);
-    if (o->pressure_count < 3) return false;
-    int32_t median = filtered_pressure(o);
-    double h = median == p ? o->relative_m : height(median, o->reference_pa);
+    o->filtered_valid=false;
+    if (o->have_sample && t<=o->last_ms) return false;
+    uint64_t elapsed=o->have_sample ? t-o->last_ms : 0;
+    float dt=(float)elapsed*0.001f;
+    o->have_sample=true; o->last_ms=t;
+    bool pressure=p>=10000 && p<=120000;
+    bool airborne=airborne_phase(o->phase);
     bool motion=o->motion.valid && o->motion.time_ms<=t && t-o->motion.time_ms<=100 &&
         isfinite(o->motion.axial_force) && isfinite(o->motion.nose_down) &&
-        isfinite(o->motion.rate_norm) && o->motion.rate_norm>=0.0f;
+        fabsf(o->motion.nose_down)<=1.001f && isfinite(o->motion.rate_norm) && o->motion.rate_norm>=0.0f;
     for (unsigned i=0;i<3;i++) motion=motion && isfinite(o->motion.velocity[i]) && isfinite(o->motion.acceleration[i]);
-    bool fix=recent(gnss,GNSS,t,1000) && gnss_fix_3d(gnss->pvt);
-    float gnss_h=fix ? (float)(int32_t)read_u32le(gnss->pvt+36)*0.001f : 0.0f;
-    float gnss_vd=fix ? (float)(int32_t)read_u32le(gnss->pvt+56)*0.001f : 0.0f;
-    if (o->phase==ON_PAD && fix && !o->have_pad_gnss) {
-        o->pad_gnss_m=o->gnss_peak_m=gnss_h; o->have_pad_gnss=true;
+    bool fix=navigation_evidence(o,gnss,t);
+    float gnss_h=o->nav_height, gnss_vd=o->nav_vd;
+    if (o->phase==ON_PAD && fix && !o->have_pad_gnss && pressure) {
+        o->pad_gnss_m=gnss_h; o->pad_gnss_accuracy=o->nav_accuracy;
+        o->pad_baro_m=(float)height(p,o->reference_pa ? o->reference_pa : p);
+        o->gnss_peak_m=gnss_h; o->gnss_peak_lower_m=gnss_h-2.0f*o->nav_accuracy;
+        o->have_pad_gnss=true;
     }
-    if (fix && gnss_h>o->gnss_peak_m) o->gnss_peak_m=gnss_h;
-    uint64_t elapsed=t-o->trend_ms;
-    if (!o->trends_valid || !elapsed || elapsed>250) {
-        o->smooth_vd=o->motion.velocity[2]; o->smooth_ad=o->motion.acceleration[2];
-        o->smooth_axial=o->motion.axial_force; o->smooth_baro=(float)h; o->baro_rate=0.0f;
-        o->candidate=false;
+    /* Use 3-D speed for pressure risk; apogee below uses vertical motion only.
+     * A fresh receiver can veto pressure even if the inertial speed is biased low. */
+    float speed=motion ? hypotf(hypotf(o->motion.velocity[0],o->motion.velocity[1]),o->motion.velocity[2]) : NAN;
+    if (recent(gnss,GNSS,t,300) && gnss_fix_3d(gnss->pvt)) {
+        float n=(float)(int32_t)read_u32le(gnss->pvt+48)*0.001f;
+        float e=(float)(int32_t)read_u32le(gnss->pvt+52)*0.001f;
+        float d=(float)(int32_t)read_u32le(gnss->pvt+56)*0.001f;
+        float gspeed=hypotf(hypotf(n,e),d);
+        speed=isfinite(speed) ? fmaxf(speed,gspeed) : gspeed;
+    }
+    if (!airborne && !isfinite(speed)) speed=0.0f; /* Stationary pad setup precedes alignment. */
+    bool trusted=baro_guard_step(&o->baro_guard,pressure ? speed : NAN,dt);
+    if (pressure && !o->reference_pa) o->reference_pa=p;
+    double h=pressure ? height(p,o->reference_pa) : o->relative_m;
+    if (pressure) o->relative_m=h; /* Raw diagnostic; not evidence until qualified. */
+    if (airborne && trusted && o->have_pad_gnss && fix) {
+        float expected=o->pad_baro_m+gnss_h-o->pad_gnss_m;
+        float allowance=fmaxf(25.0f,3.0f*(o->nav_accuracy+o->pad_gnss_accuracy));
+        if (fabs(h-expected)>allowance) trusted=false;
+    }
+    if (airborne && trusted && o->pressure_recovery_pending && (!o->have_pad_gnss || !fix)) trusted=false;
+    if (airborne && trusted && o->have_pressure_height && t-o->pressure_height_ms<=250u && motion) {
+        float step_dt=(float)(t-o->pressure_height_ms)*0.001f;
+        float limit=4.0f+2.0f*fabsf(o->motion.velocity[2])*step_dt+25.0f*step_dt*step_dt;
+        if (fabs(h-o->last_pressure_height)>limit) trusted=false;
+    }
+    if (!trusted || !pressure) {
+        if (airborne) { o->pressure_peak_incomplete=true; o->pressure_recovery_pending=true; }
+        o->pressure_count=o->pressure_index=0; o->baro_trends_valid=false; o->have_pressure_height=false;
+        o->landing_window=false;
+        if (!o->baro_guard.blocked) { o->baro_guard.blocked=true; o->baro_guard.clear_s=0; }
     } else {
-        float dt=(float)elapsed*0.001f, a=dt/(0.15f+dt), old=o->smooth_baro;
-        o->smooth_baro+=a*((float)h-o->smooth_baro);
-        o->baro_rate+=a*((o->smooth_baro-old)/dt-o->baro_rate);
+        o->pressures[o->pressure_index]=p; o->pressure_index=(o->pressure_index+1)%3;
+        if (o->pressure_count<3) o->pressure_count++;
+        o->last_pressure_height=(float)h; o->pressure_height_ms=t; o->have_pressure_height=true;
+        if (o->pressure_count==3) {
+            h=height(filtered_pressure(o),o->reference_pa);
+            uint64_t gap=t-o->baro_trend_ms;
+            if (!o->baro_trends_valid || !gap || gap>250u) { o->smooth_baro=(float)h; o->baro_rate=0; }
+            else {
+                float bt=(float)gap*0.001f, gain=bt/(0.15f+bt), old=o->smooth_baro;
+                o->smooth_baro+=gain*((float)h-o->smooth_baro);
+                o->baro_rate+=gain*((o->smooth_baro-old)/bt-o->baro_rate);
+            }
+            o->baro_trend_ms=t; o->baro_trends_valid=o->filtered_valid=true;
+            o->pressure_recovery_pending=false;
+        }
+    }
+    o->pressure_trusted=trusted && pressure;
+    uint64_t trend_elapsed=t-o->trend_ms;
+    if (!o->trends_valid || !trend_elapsed || trend_elapsed>250u || !motion) {
+        o->smooth_vd=o->motion.velocity[2]; o->smooth_ad=o->motion.acceleration[2];
+        o->smooth_axial=o->motion.axial_force; o->candidate=false;
+    } else {
+        float mt=(float)trend_elapsed*0.001f, a=mt/(0.15f+mt);
         o->smooth_vd+=a*(o->motion.velocity[2]-o->smooth_vd);
         o->smooth_ad+=a*(o->motion.acceleration[2]-o->smooth_ad);
         o->smooth_axial+=a*(o->motion.axial_force-o->smooth_axial);
     }
     o->trend_ms=t; o->trends_valid=motion;
-    Phase before = o->phase;
+    /* Gyro-propagated quaternion nose direction is corroboration/telemetry only:
+     * a tilted rocket may still be ascending, and one can descend nose-up. */
+    if (motion && o->motion.nose_down< -0.5f) o->seen_upward=true;
+    if (motion && o->seen_upward && o->motion.nose_down> -0.1f) {
+        if (!o->tilt_candidate) { o->tilt_candidate=true; o->tilt_since_ms=t; }
+        if (t-o->tilt_since_ms>=200u) o->tilt_over=true;
+    } else o->tilt_candidate=false;
+    Phase before=o->phase;
     switch (before) {
     case ON_PAD:
-        if (held(o,motion && o->motion.launch_seen && fix && o->have_pad_gnss &&
+        if (held(o,motion && o->motion.launch_seen && fix && o->have_pad_gnss && o->filtered_valid &&
                  gnss_h>o->pad_gnss_m+2.0f && gnss_vd< -1.0f && h>3.0 &&
                  o->smooth_vd< -3.0f && o->motion.nose_down< -0.25f,t,40)) {
-            o->phase = BOOST;
-            o->peak_m = h;
-            o->peak_speed=-o->smooth_vd;
+            o->phase=BOOST; o->peak_m=h; o->peak_speed=-o->smooth_vd;
         }
         break;
     case BOOST:
-        if (h>o->peak_m) o->peak_m=h;
+        if (o->filtered_valid && h>o->peak_m) o->peak_m=h;
         if (-o->smooth_vd>o->peak_speed) o->peak_speed=-o->smooth_vd;
         if (held(o,motion && o->smooth_axial<9.80665f && o->smooth_ad>1.0f &&
                  o->smooth_vd< -3.0f && -o->smooth_vd<o->peak_speed-1.0f,t,150)) o->phase=COAST;
         break;
     case COAST:
-    case ASCENT:
-        if (h > o->peak_m) {
-            o->peak_m = h;
-        }
-        /* Vertical velocity, not total speed: horizontal motion at apogee is normal.
-         * Attitude/gyro checks reject implausible evidence without requiring nose-down. */
-        if (held(o,motion && fix && o->smooth_vd>0.5f && o->smooth_ad> -2.0f &&
-                 o->baro_rate<0.5f && h<o->peak_m-1.0 && gnss_vd>0.0f &&
-                 gnss_h<=o->gnss_peak_m-0.5f && isfinite(o->motion.nose_down) &&
-                 isfinite(o->motion.rate_norm) && o->motion.rate_norm<20.0f,t,200)) {
-            o->phase = DESCENT;
-            o->landing_window = false;
+    case ASCENT: {
+        if (o->filtered_valid && h>o->peak_m) o->peak_m=h;
+        bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
+            gnss_vd>fmaxf(0.5f,2.0f*o->nav_speed_accuracy) &&
+            gnss_h+2.0f*o->nav_accuracy<o->gnss_peak_lower_m-0.5f &&
+            gnss_h+2.0f*o->nav_accuracy<o->descent_first_height-2.0f*o->descent_first_accuracy-0.5f;
+        bool baro_descent=o->filtered_valid && o->baro_rate<0.5f && h<o->peak_m-1.0;
+        bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
+        if (held(o,motion && o->smooth_vd>0.5f && o->smooth_ad> -2.0f && navigation_descent &&
+                 (quarantined || baro_descent),t,500u)) {
+            o->phase=DESCENT; o->landing_window=false;
         }
         break;
+    }
     case DESCENT:
-        if (landed(o, t, h, imu, gnss)) {
-            o->phase = LANDED;
-        }
+        if (o->filtered_valid && landed(o,t,h,imu,gnss)) o->phase=LANDED;
         break;
-    default:
-        break;
+    default: break;
     }
-    if (before != o->phase) {
-        o->votes = 0;
-        o->candidate=false;
-    }
-    return before != o->phase;
+    if (before!=o->phase) { o->votes=0; o->candidate=false; }
+    return before!=o->phase;
 }

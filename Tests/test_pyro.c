@@ -91,6 +91,13 @@ static void sensing(void) {
     CHECK(c.state[0]==CONT_CLOSED);
     continuity_update(&c,300,16000,drain,true); CHECK(!c.state[0] && !c.supply_present);
     continuity_update(&c,320,0,drain,true); CHECK(!c.state[0]);
+    c=(Continuity){0};
+    for (unsigned n=0;n<10;n++) continuity_update(&c,400,16000,drain,true);
+    CHECK(!c.supply_present && c.state[0]==CONT_UNKNOWN);
+    for (unsigned n=1;n<=3;n++) continuity_update(&c,400+n*20u,16000,drain,true);
+    CHECK(c.supply_present && c.state[0]==CONT_CLOSED);
+    continuity_update(&c,450,16000,drain,true);
+    CHECK(!c.supply_present && c.state[0]==CONT_UNKNOWN); /* Reordered conversion. */
 }
 int main(void) {
     sequence(1000); sequence(UINT32_MAX-1000u); faults(); deployment(); sensing();

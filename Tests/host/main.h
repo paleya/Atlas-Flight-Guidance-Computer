@@ -20,6 +20,8 @@ enum { HAL_OK, TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_OCMODE_PWM1, TIM_OCMODE_PWM2,
 #define __HAL_TIM_GET_COUNTER(timer) ((timer)->Instance->CNT)
 #define __DMB() ((void)0)
 uint32_t HAL_GetTick(void);
+int HAL_I2C_Master_Transmit(I2C_HandleTypeDef *i2c, uint16_t address, uint8_t *data, uint16_t size, uint32_t timeout);
+int HAL_I2C_Master_Receive(I2C_HandleTypeDef *i2c, uint16_t address, uint8_t *data, uint16_t size, uint32_t timeout);
 int HAL_TIM_IC_Start_IT(TIM_HandleTypeDef *timer, unsigned channel);
 uint32_t HAL_TIM_ReadCapturedValue(TIM_HandleTypeDef *timer, unsigned channel);
 int HAL_TIM_PWM_Stop(TIM_HandleTypeDef *timer, unsigned channel);

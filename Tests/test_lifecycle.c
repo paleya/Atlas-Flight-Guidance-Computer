@@ -4,6 +4,7 @@
 #include "ff.h"
 #include "semphr.h"
 #include <inttypes.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,9 +14,11 @@
 static uint32_t tick;
 static int critical, mutex, pulses;
 static bool sounding;
-static unsigned delays, idle;
+static unsigned delays, idle, watchdog_refreshes;
 static jmp_buf end_service;
 static bool supervisor_once;
+static bool writing_outage_log, late_sample;
+static uint32_t storage_started;
 static TestTimer tone_timer;
 TIM_HandleTypeDef htim2, htim15 = {.Instance = &tone_timer};
 IWDG_HandleTypeDef hiwdg1;
@@ -54,7 +57,7 @@ void Error_Handler(void) { abort(); }
 void serial_begin(void) {}
 void sd_forget(void) {}
 void acquire_adc(void) {}
-void HAL_IWDG_Refresh(IWDG_HandleTypeDef *w) { (void)w; }
+void HAL_IWDG_Refresh(IWDG_HandleTypeDef *w) { CHECK(w == &hiwdg1); watchdog_refreshes++; }
 void motion_irq(void) {}
 void bno_irq(void) {}
 void gnss_pps_irq(uint32_t capture) { (void)capture; }
@@ -68,6 +71,15 @@ void osDelay(uint32_t ms) {
         CHECK(ms == 10);
         longjmp(end_service, 1);
     }
+    if (writing_outage_log) {
+        uint32_t elapsed = tick - storage_started;
+        if (elapsed >= 350 && !late_sample) {
+            Record sample = {.kind = HIGH_G, .value = {321, 2, 3, 4, 0, 1}};
+            publish(&sample);
+            late_sample = true;
+        }
+        if (elapsed >= 700) longjmp(end_service, 1);
+    }
     if (ms == 100 && recorder_log_drained() && !sd_is_open() && ++idle == 3)
         longjmp(end_service, 1);
 }
@@ -76,20 +88,218 @@ static void pressure(int32_t pa) {
     Record sample = {.kind = PRESSURE, .value = {0, 0, pa}};
     publish_pressure(&sample);
 }
+static int32_t check_pressure_row(int32_t pa, bool raw_valid, bool filtered_valid) {
+    pressure(pa);
+    Record row;
+    char csv[LINE_CAPACITY];
+    CHECK(read_latest(PRESSURE, &row));
+    if (row.value[6] != raw_valid || row.value[8] != filtered_valid)
+        fprintf(stderr,"pressure at %u: raw=%d filtered=%d expected=%d/%d\n",tick,row.value[6],row.value[8],raw_valid,filtered_valid);
+    CHECK(row.value[6] == raw_valid && row.value[8] == filtered_valid);
+    /* Rejected duplicate timestamps must not inherit the previous sample's
+       physical trust into the asynchronous estimator mailbox. */
+    if (!raw_valid) CHECK(row.value[9] == 0);
+    CHECK(record_csv(&row, csv, sizeof csv) > 0);
+    CHECK(strstr(csv, filtered_valid ? " filtered_valid=1" : " filtered_valid=0") != NULL);
+    return row.value[7];
+}
+static void pressure_archive(void) {
+    CHECK(check_pressure_row(101325, true, false) == 0);
+    tick++;
+    CHECK(check_pressure_row(101225, true, false) == 0);
+    tick++;
+    int32_t last_height = check_pressure_row(101225, true, true);
+    CHECK(last_height > 0);
+    tick += 1501;
+    CHECK(check_pressure_row(101325, true, false) == last_height);
+    /* A data gap now quarantines pressure until one continuous second of
+       low-speed evidence, followed by three newly accepted median samples. */
+    for (unsigned i=0;i<52;i++) {
+        tick+=20;
+        CHECK(check_pressure_row(101325, true, false) == last_height);
+    }
+    tick+=20;
+    CHECK(check_pressure_row(101325, true, true) == 0);
+    CHECK(check_pressure_row(101325, false, false) == 0); /* Duplicate sample time. */
+    tick++;
+    CHECK(check_pressure_row(9999, false, false) == 0);
+}
 static void word(uint8_t *p,int32_t value) {
     for (unsigned b=0;b<4;b++) p[b]=(uint8_t)((uint32_t)value>>(8*b));
 }
-static void flight(Record *gnss,unsigned duration,int32_t pa,int32_t msl,float axial,float vd,float ad) {
+
+void test_runtime_resilience(void) {
+    app_set_reset_flags(0xa5000000u);
+    app_init();
+    Record boot, row;
+    CHECK(read_latest(BOOT, &boot) && (uint32_t)boot.value[2] == 0xa5000000u);
+    CHECK(!read_latest((Kind)-1, &row) && !read_latest(KIND_COUNT, &row));
+    CHECK(!read_latest(BOOT, NULL) && !take_log_record(NULL));
+    publish(NULL); publish_pressure(NULL); submit_flight_motion(NULL);
+    row = (Record){.kind = (Kind)-1}; publish(&row);
+    row.kind = KIND_COUNT; publish(&row);
+    set_device_status((Device)-1, 0); set_device_status(DEV_ADC + 1, 0);
+    service_alive((Service)-1); service_alive(TASK_COUNT);
+    row = (Record){.kind = IMU}; publish(&row);
+    CHECK(row.sequence == boot.sequence + 1);
+
+    Record gps = {.kind = GNSS}; gps.pvt[20] = 3; gps.pvt[21] = 1;
+    tick = 100; word(gps.pvt, 604799800); publish(&gps);
+    tick = 500; word(gps.pvt, 200); publish(&gps); /* Genuine week wrap. */
+    CHECK(read_latest(GNSS, &row) && row.uptime_ms == 500);
+    tick = 600; word(gps.pvt, 100); publish(&gps); /* Backward epoch. */
+    tick = 700; word(gps.pvt, 200); publish(&gps); /* Replay latest. */
+    CHECK(read_latest(GNSS, &row) && row.uptime_ms == 500 && read_u32le(row.pvt) == 200);
+    tick = 800; word(gps.pvt, 300); publish(&gps);
+    CHECK(read_latest(GNSS, &row) && row.uptime_ms == 800);
+
+    for (unsigned i = 0; i < TASK_COUNT; i++) service_alive((Service)i);
+    unsigned refreshed = watchdog_refreshes;
+    tick += 12001;
+    for (unsigned i = 1; i < TASK_COUNT; i++) service_alive((Service)i);
+    supervisor_once = true;
+    if (!setjmp(end_service)) app_supervisor();
+    CHECK(watchdog_refreshes == refreshed); /* One stuck task withholds the watchdog. */
+    service_alive(TASK_MOTION);
+    supervisor_once = true;
+    if (!setjmp(end_service)) app_supervisor();
+    CHECK(watchdog_refreshes == refreshed + 1);
+}
+
+static void check_fix_status(uint32_t now, int packet_ok, int32_t fix_age) {
+    tick = now;
+    /* All service loops are running even when some instruments return no data. */
+    for (unsigned i = 0; i < TASK_COUNT; i++) service_alive((Service)i);
+    unsigned previous = watchdog_refreshes;
+    supervisor_once = true;
+    if (!setjmp(end_service)) app_supervisor();
+    CHECK(watchdog_refreshes == previous + 1);
+    Record row;
+    CHECK(read_latest(FLIGHT_STATUS, &row) && row.uptime_ms == uptime_ms() - 10);
+    CHECK(row.value[1] == packet_ok && row.value[2] == fix_age);
+    char csv[LINE_CAPACITY], expected[80];
+    snprintf(expected, sizeof expected, "gnss_fix_ok=%d gnss_fix_age_ms=%" PRId32, packet_ok, fix_age);
+    CHECK(record_csv(&row, csv, sizeof csv) && strstr(csv, expected));
+}
+
+void test_outage_status(void) {
+    app_init();
+    for (unsigned i = 0; i < 3; i++) { tick += 20; pressure(101325); }
+    CHECK(mark_pad());
+    check_fix_status(1500, -1, -1);
+    Record gps = {.kind = GNSS};
+    publish(&gps);
+    check_fix_status(2500, 0, -1);
+    tick = UINT32_MAX - 2500;
+    gps.pvt[20] = 3;
+    gps.pvt[21] = 1;
+    publish(&gps);
+    check_fix_status(tick, 1, 0);
+    /* Same receiver epoch after tick wrap cannot make the coordinates fresh. */
+    tick = 2499;
+    publish(&gps);
+    check_fix_status(tick, 1, 5000);
+    gps.pvt[21] = 0;
+    publish(&gps);
+    check_fix_status(3499, 0, 6000);
+    check_fix_status(20000, 0, 22501);
+    check_fix_status(UINT32_C(2147483648), 0, INT32_MAX);
+    gps.pvt[21] = 1;
+    word(gps.pvt, 1000);
+    publish(&gps);
+    check_fix_status(tick, 1, 0);
+    gps.pvt[21] = 0;
+    publish(&gps);
+    Record invalid = {.kind = ESTIMATOR_STATUS, .value = {72, 1, 1, 0}};
+    publish(&invalid);
+    storage_started = tick;
+    writing_outage_log = true;
+    if (!setjmp(end_service)) StorageTask(NULL);
+    CHECK(current_phase() == ON_PAD && late_sample && sd_is_open() && !sd_errors());
+
+    /* Remount without the landing/close path. Only data visible on the FAT image counts. */
+    FATFS volume;
+    CHECK(f_mount(&volume, "0:", 1) == FR_OK);
+    unsigned statuses = 0, packets = 0, healthy_raw = 0, estimator_faults = 0;
+    for (unsigned segment = 0; ; segment++) {
+        char path[24];
+        snprintf(path, sizeof path, "0:A%07u.CSV", segment);
+        FIL file;
+        FRESULT opened = f_open(&file, path, FA_READ);
+        if (opened == FR_NO_FILE) break;
+        CHECK(opened == FR_OK);
+        char bytes[9001]; /* Test build limits each FAT segment to 9000 bytes. */
+        UINT n;
+        CHECK(f_read(&file, bytes, sizeof bytes - 1, &n) == FR_OK && f_eof(&file));
+        bytes[n] = 0;
+        for (char *row = strtok(bytes, "\r\n"); row; row = strtok(NULL, "\r\n")) {
+            if (strstr(row, ",flight_status,")) statuses++;
+            if (strstr(row, ",gnss,")) packets++;
+            if (strstr(row, ",on-pad,adxl375,ax_raw=321") && strstr(row, "archive_only=1")) healthy_raw++;
+            if (strstr(row, ",estimator_status,samples=72 missed=1 aligned=1 valid=0")) estimator_faults++;
+        }
+        CHECK(f_close(&file) == FR_OK);
+    }
+    CHECK(statuses == 8 && packets == 6 && healthy_raw == 1 && estimator_faults == 1);
+    CHECK(f_mount(NULL, "0:", 0) == FR_OK);
+}
+static float flight_height;
+static int32_t flight_pressure(void) {
+    return (int32_t)lround(101325.0*pow(1.0-flight_height/44330.0,1.0/0.19029496));
+}
+static void flight(Record *gnss,unsigned duration,float axial,float vd,float ad) {
     for (unsigned n=0;n<duration;n++) {
         tick++;
+        flight_height-=vd*0.001f;
         FlightMotion m={.time_ms=tick,.valid=true,.axial_force=axial,.nose_down=-1,
                         .velocity={0,0,vd},.acceleration={0,0,ad}};
         submit_flight_motion(&m);
         if (n%20==19) {
-            word(gnss->pvt,tick); word(gnss->pvt+36,msl); word(gnss->pvt+56,(int32_t)(vd*1000));
-            publish(gnss); pressure(pa);
+            word(gnss->pvt,tick); word(gnss->pvt+36,(int32_t)lroundf(flight_height*1000));
+            word(gnss->pvt+56,(int32_t)(vd*1000));
+            publish(gnss); pressure(flight_pressure());
         }
     }
+}
+static void pressure_outage_apogee(void) {
+    /* Exercise the real supervisor path, not observer_sample directly. */
+    tick+=10000; app_init(); flight_height=0;
+    for (unsigned n=0;n<60;n++) { tick+=20; pressure(101325); }
+    CHECK(mark_pad());
+    Record gps={.kind=GNSS}; gps.pvt[20]=3; gps.pvt[21]=1;
+    word(gps.pvt+40,500); word(gps.pvt+44,500); word(gps.pvt+68,100);
+    flight(&gps,1200,9.80665f,0,0);
+    flight(&gps,500,30,-25,-20);
+    CHECK(current_phase()==BOOST);
+    flight(&gps,800,-2,-15,9);
+    CHECK(current_phase()==COAST);
+    FlightMotion motion={.valid=true,.nose_down=-1,.rate_norm=30,
+        .velocity={350,0,-10},.acceleration={0,0,9}};
+    tick+=20; motion.time_ms=tick; submit_flight_motion(&motion);
+    int32_t peak_mm=(int32_t)lroundf((flight_height+0.2f)*1000);
+    word(gps.pvt,tick); word(gps.pvt+36,peak_mm); word(gps.pvt+48,350000); word(gps.pvt+56,-10000);
+    publish(&gps); pressure(90000); /* Quarantined pressure must not set the peak. */
+    Record original; CHECK(read_latest(PRESSURE,&original));
+    CHECK(original.value[6] && !original.value[8] && !original.value[9]);
+    unsigned began=tick,last_fix=tick;
+    motion.velocity[2]=4;
+    for (unsigned n=0;n<140 && current_phase()==COAST;n++) {
+        tick+=20; motion.time_ms=tick; submit_flight_motion(&motion);
+        if (tick-last_fix>=100) {
+            last_fix=tick; word(gps.pvt,tick); word(gps.pvt+36,peak_mm-(int32_t)(tick-began)*4);
+            word(gps.pvt+56,4000); publish(&gps);
+        }
+        for (unsigned i=0;i<TASK_COUNT;i++) service_alive((Service)i);
+        supervisor_once=true;
+        if (!setjmp(end_service)) app_supervisor();
+    }
+    Record cached,event,transition;
+    CHECK(current_phase()==DESCENT && read_latest(PRESSURE,&cached));
+    CHECK(cached.sequence==original.sequence && cached.uptime_ms==original.uptime_ms);
+    CHECK(read_latest(APOGEE_REPORT,&event) && event.phase==APOGEE && !event.value[6]);
+    CHECK(read_latest(PHASE_CHANGE,&transition) && transition.phase==DESCENT && transition.value[0]==APOGEE);
+    CHECK(transition.sequence==event.sequence+1);
+    CHECK(!critical && !mutex);
 }
 static void check_card(uint32_t terminal_sequence) {
     FATFS volume;
@@ -142,9 +352,10 @@ void test_lifecycle(void) {
     buzzer_service(current_phase());
     CHECK(pulses == 2);
 
+    pressure_archive();
     Record imu = {.kind = IMU, .value = {0, 0, 0, 0, 0, 0, 2048}};
     for (unsigned i = 0; i < 500; i++) publish(&imu);
-    for (unsigned i = 0; i < 3; i++) { tick += 50; pressure(101325); }
+    for (unsigned i = 0; i < 60; i++) { tick += 20; pressure(101325); }
     CHECK(calibration_work_begin() && calibration_work_begin());
     CHECK(!mark_pad() && current_phase()==CALIBRATION);
     calibration_work_end();
@@ -162,27 +373,29 @@ void test_lifecycle(void) {
     Record gnss = {.kind = GNSS};
     gnss.pvt[20] = 3;
     gnss.pvt[21] = 1;
+    word(gnss.pvt+40,500); word(gnss.pvt+44,500); word(gnss.pvt+68,100);
     gnss.pvt[52] = 200;
-    flight(&gnss,100,101325,0,9.80665f,0,0);
-    flight(&gnss,500,100800,50000,30,-25,-20);
+    flight_height=0;
+    flight(&gnss,1200,9.80665f,0,0);
+    flight(&gnss,500,30,-25,-20);
     CHECK(current_phase() == BOOST);
     buzzer_service(current_phase());
     CHECK(!sounding);
-    flight(&gnss,800,100800,50000,-2,-15,9);
+    flight(&gnss,800,-2,-15,9);
     CHECK(current_phase() == COAST);
-    flight(&gnss,1000,101210,10000,0,3,9);
+    flight(&gnss,2200,0,5,9);
     Record event;
     CHECK(current_phase() == DESCENT && read_latest(APOGEE_REPORT, &event));
     CHECK(event.phase == APOGEE && event.value[1] == 1 && event.value[4] == 200);
     CHECK(read_latest(PHASE_CHANGE, &event) && event.value[0] == APOGEE && event.phase == DESCENT);
     gnss.pvt[52] = 0;
     word(gnss.pvt+56,0);
-    for (unsigned i = 0; i < 24 && current_phase() == DESCENT; i++) {
-        tick += 1000;
+    for (unsigned i = 0; i < 1200 && current_phase() == DESCENT; i++) {
+        tick += 20;
         for (unsigned b = 0; b < 4; b++) gnss.pvt[b] = (uint8_t)(tick >> (8*b));
         publish(&gnss);
         publish(&imu);
-        pressure(101210);
+        pressure(flight_pressure());
     }
     CHECK(current_phase() == LANDED && read_latest(PHASE_CHANGE, &event));
     uint32_t terminal_sequence = event.sequence;
@@ -211,4 +424,5 @@ void test_lifecycle(void) {
     CHECK(read_latest(SD_STATUS, &event) && !event.value[0] && event.value[9] == 1 &&
           (uint32_t)event.value[4] == terminal_sequence);
     check_card(terminal_sequence);
+    pressure_outage_apogee();
 }

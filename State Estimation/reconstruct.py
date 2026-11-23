@@ -1,9 +1,10 @@
-"""Reconstruct a recorded session in ENU, with optional pad-relative NED estimates."""
+"""Export recorded GNSS estimates or a pressure-only height history from one boot."""
 import argparse
 from collections import Counter, OrderedDict
 import csv
 from datetime import date
 import math
+import re
 import shutil
 import struct
 import tempfile
@@ -13,8 +14,13 @@ from pathlib import Path
 A = 6378137.0
 E2 = 6.6943799901413165e-3
 WEEK_MS = 604800000
+MAX_RECORD_CHARS = 4096  # Firmware rows are <=640 bytes; leave room for older extensions.
 REPLAY_ACCEL_PSD = 4.0  # White-acceleration spectral density in m²/s³
 GROUPS = ("position", "velocity", "acceleration")
+INPUT_COLUMNS = ["sequence", "uptime_ms", "utc_ms", "phase", "record", "measurements"]
+EVENT_COLUMNS = INPUT_COLUMNS[:4]
+PRESSURE_OUTPUT = [*EVENT_COLUMNS, "pressure_pa", "temperature_c", "first_pressure_pa",
+                   "height_change_from_first_m", "recorder_reference_pa", "recorder_relative_height_m"]
 VECTOR_COLUMNS = [f"{g}_{axis}_{unit}" for g, unit in zip(GROUPS, ("m", "m_s", "m_s2"))
                   for axis in ("east", "north", "up", "magnitude")]
 ANGLE_COLUMNS = [f"{g}_{name}_deg" for g in GROUPS for name in ("azimuth", "elevation")]
@@ -38,7 +44,54 @@ def dot(a, b):
     return sum(x*y for x, y in zip(a, b))
 
 def fields(text):
-    return dict(item.split("=", 1) for item in text.split())
+    parsed = {}
+    for item in text.split():
+        key, value = item.split("=", 1)
+        if key in parsed:
+            raise ValueError(f"Duplicate measurement field {key}")
+        parsed[key] = value
+    return parsed
+
+def measurement_int(measurements, key, minimum, maximum):
+    raw = measurements.get(key, "")
+    if not re.fullmatch(r"-?[0-9]+", raw):
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if minimum <= value <= maximum else None
+
+def pressure_height(pressure, reference):
+    return 44330 * (1 - (pressure / reference)**0.19029496)
+
+def pressure_history(rows):
+    first = None
+    for row in rows:
+        if row["record"] != "ms5611":
+            continue
+        try:
+            measurements = fields(row["measurements"])
+        except ValueError:
+            continue
+        pressure = measurement_int(measurements, "pressure_pa", 10000, 120000)
+        if pressure is None:
+            continue
+        if first is None:
+            first = pressure
+        result = {key: row[key] for key in EVENT_COLUMNS}
+        result.update(pressure_pa=pressure, first_pressure_pa=first,
+                      height_change_from_first_m=pressure_height(pressure, first))
+        temperature = measurement_int(measurements, "temp_centi_c", -4000, 8500)
+        if temperature is not None:
+            result["temperature_c"] = temperature / 100
+        reference = measurement_int(measurements, "reference_pa", 10000, 120000)
+        if reference is not None:
+            result["recorder_reference_pa"] = reference
+            relative = measurement_int(measurements, "relative_mm", -(1 << 31), (1 << 31) - 1)
+            if measurements.get("relative_valid") == "1" and relative is not None:
+                result["recorder_relative_height_m"] = relative / 1000
+        yield result
 
 def decode_pvt(raw, reported=None, diagnostics=None):
     if len(raw) != 92:
@@ -124,11 +177,14 @@ def reconstruct(rows, pad=None, diagnostics=None):
             ms = int(row["uptime_ms"])
             if row["record"] == "ms5611":
                 measurements = fields(row["measurements"])
-                p = int(measurements["pressure_pa"])
-                if 10000 <= p <= 120000:
+                p = measurement_int(measurements, "pressure_pa", 10000, 120000)
+                if p is not None:
                     last_pressure = ms, p
+                    if diagnostics is not None:
+                        diagnostics["pressure_samples"] += 1
                     if pad is not None:
-                        pad.record_pressure(ms, row["phase"], p, measurements.get("temp_centi_c"))
+                        temperature = measurement_int(measurements, "temp_centi_c", -4000, 8500)
+                        pad.record_pressure(ms, row["phase"], p, temperature)
                 continue
             if row["record"] != "gnss":
                 continue
@@ -144,11 +200,25 @@ def reconstruct(rows, pad=None, diagnostics=None):
             prior = None
             continue
         day = pvt["epoch_day"]
-        new_week = day is not None and last_epoch_day is not None and day - last_epoch_day >= 7
+        day_delta = day - last_epoch_day if day is not None and last_epoch_day is not None else None
+        elapsed = ms - last_fix_ms if last_fix_ms is not None else 0
+        new_week = (day_delta is not None and day_delta >= 7 and elapsed >= WEEK_MS
+                    and abs(day_delta * 86400000 - elapsed) < 86400000)
         if pvt["tow"] == last_tow and not new_week:
             if last_epoch_day is None:
                 last_epoch_day = day
             continue
+        if last_tow is not None and not new_week:
+            advance = (pvt["tow"] - last_tow) % WEEK_MS
+            if not 0 < advance < WEEK_MS // 2 or (day_delta is not None and day_delta < 0):
+                # A replayed/backward receiver epoch cannot seed a new filter or
+                # become a fresh trajectory point. Break derivatives across it.
+                if prior is not None:
+                    gnss_segment += 1
+                prior = None
+                if diagnostics is not None:
+                    diagnostics["rejected_epochs"] += 1
+                continue
         last_tow, last_epoch_day = pvt["tow"], day
         pos = ecef(pvt["lat"], pvt["lon"], pvt["ellipsoid"])
         local = basis(pvt["lat"], pvt["lon"])
@@ -158,8 +228,11 @@ def reconstruct(rows, pad=None, diagnostics=None):
         earth_velocity = [dot(pvt["enu"], xyz) for xyz in zip(*local)]
         velocity = [dot(unit, earth_velocity) for unit in axes]
         dt = ((pvt["tow"]-prior[0]) % WEEK_MS)/1000 if prior else None
-        ok_dt = dt is not None and 0.02 <= dt <= 3 and last_fix_ms is not None and 0 <= ms-last_fix_ms <= 3500
-        result = {key: row[key] for key in ("sequence", "uptime_ms", "utc_ms", "phase")}
+        ok_dt = (dt is not None and 0.02 <= dt <= 3 and 0 <= ms-last_fix_ms <= 3500
+                 and day_delta in (None, 0, 1))
+        if prior is not None and not ok_dt:
+            gnss_segment += 1
+        result = {key: row[key] for key in EVENT_COLUMNS}
         result.update(lat_deg=pvt["lat"], lon_deg=pvt["lon"], ellipsoid_m=pvt["ellipsoid"],
                       msl_m=pvt["msl"], h_accuracy_m=pvt["hacc"], v_accuracy_m=pvt["vacc"],
                       speed_accuracy_m_s=pvt["speed_acc"], gnss_tow_ms=pvt["tow"],
@@ -182,7 +255,7 @@ def reconstruct(rows, pad=None, diagnostics=None):
                 baro_reference = last_pressure[1], pvt["msl"]
             else:
                 p0, h0 = baro_reference
-                baro_height = h0+44330*(1-(last_pressure[1]/p0)**0.19029496)
+                baro_height = h0 + pressure_height(last_pressure[1], p0)
                 vertical.measure(baro_height, 3.0, True)
             last_baro_used = last_pressure
         result.update(filtered_msl_m=vertical.h, filtered_up_m_s=vertical.v,
@@ -193,6 +266,23 @@ def reconstruct(rows, pad=None, diagnostics=None):
         prior, last_fix_ms = (pvt["tow"], velocity), ms
         yield result
 
+def csv_records(path, stream):
+    # Recorder CSV uses one LF-terminated physical line per record. A damaged
+    # quote must never absorb valid rows that follow, and a torn tail may look valid.
+    line_number = 0
+    while True:
+        line = stream.readline(MAX_RECORD_CHARS + 1)
+        if not line:
+            break
+        line_number += 1
+        if len(line) > MAX_RECORD_CHARS:
+            raise ValueError(f"{path.name} line {line_number}: recorder row exceeds {MAX_RECORD_CHARS} characters")
+        if line.endswith("\n"):
+            try:
+                yield next(csv.reader([line], strict=True))
+            except csv.Error as exc:
+                raise ValueError(f"{path.name} line {line_number}: {exc}") from exc
+
 def read_segments(paths):
     # A failed card sync can replay the most recent batch in a new segment.
     last_sequence = None
@@ -200,21 +290,28 @@ def read_segments(paths):
     recent = OrderedDict()
     for path in paths:
         with path.open("r", encoding="ascii", errors="replace", newline="") as stream:
-            # The recorder terminates every committed row with LF. A power cut can
-            # leave a valid-looking prefix of a number at the end of an old segment.
-            reader = csv.DictReader(line for line in stream if line.endswith("\n"))
-            if reader.fieldnames != ["sequence", "uptime_ms", "utc_ms", "phase", "record", "measurements"]:
+            reader = csv_records(path, stream)
+            if next(reader, None) != INPUT_COLUMNS:
                 raise ValueError(f"{path.name} has an unknown CSV header")
-            for row in reader:
-                if None in row or not row.get("measurements") or not row.get("record"):
+            for values in reader:
+                if len(values) < 5 or not values[4]:
                     continue
+                damaged = len(values) != len(INPUT_COLUMNS) or not values[5]
+                if damaged and values[4] != "gnss":
+                    continue
+                row = dict(zip(INPUT_COLUMNS, values))
                 try:
-                    seq, ms = int(row["sequence"]), int(row["uptime_ms"])
-                except (KeyError, ValueError, TypeError):
+                    seq, ms = int(values[0]), int(values[1])
+                except ValueError:
+                    if values[4] == "gnss":
+                        row["measurements"] = ""
+                        yield row
                     continue
-                signature = (ms, row.get("utc_ms"), row.get("phase"), row.get("record"), row.get("measurements"))
+                signature = (ms, *values[2:])
                 if not 0 <= seq <= 0xffffffff:
                     raise ValueError("Sequence outside the recorder's uint32 range")
+                if not 0 <= ms < (1 << 64):
+                    raise ValueError("Uptime outside the recorder's uint64 range")
                 if seq in recent:
                     if recent.get(seq) != signature:
                         raise ValueError("Sequence overlap differs between files; select segments from one recorder boot")
@@ -227,19 +324,25 @@ def read_segments(paths):
                 if len(recent) > 512:
                     recent.popitem(last=False)
                 last_sequence, last_time = seq, ms
+                if damaged:
+                    # Preserve a recognizable GNSS interruption for derivative and filter resets.
+                    row["measurements"] = ""
                 yield row
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", metavar="LOG", type=Path, nargs="+", help="recorder files from one boot, in order")
     parser.add_argument("-o", "--output", required=True, type=Path, help="new CSV file")
-    parser.add_argument("--pad-ned", action="store_true",
-                        help="include pad-relative GNSS/pressure estimates (requires NumPy and SciPy)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pad-ned", action="store_true",
+                      help="include pad-relative GNSS/pressure estimates (requires NumPy and SciPy)")
+    mode.add_argument("--pressure-only", action="store_true",
+                      help="export pressure and relative height at barometer sample times, without GNSS")
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Choose a new output filename")
     pad = None
-    columns = OUTPUT
+    columns = PRESSURE_OUTPUT if args.pressure_only else OUTPUT
     if args.pad_ned:
         try:
             from pad_ned import COLUMNS, PadNedReplay
@@ -255,12 +358,21 @@ def main():
         with tempfile.TemporaryFile(mode="w+", newline="", encoding="utf-8") as work:
             writer = csv.DictWriter(work, fieldnames=columns)
             writer.writeheader()
-            for values in reconstruct(read_segments(args.logs), pad, diagnostics):
+            rows = read_segments(args.logs)
+            values_to_write = pressure_history(rows) if args.pressure_only else reconstruct(rows, pad, diagnostics)
+            for values in values_to_write:
                 writer.writerow({k: round(v, 7) if isinstance(v, float) else v for k, v in values.items()})
                 count += 1
             if diagnostics["summary_mismatches"]:
                 print(f"GNSS summary discrepancies: {diagnostics['summary_mismatches']}", file=sys.stderr)
+            if diagnostics["rejected_epochs"]:
+                print(f"GNSS backward/replayed epochs rejected: {diagnostics['rejected_epochs']}", file=sys.stderr)
             if count == 0:
+                if args.pressure_only:
+                    raise ValueError("No valid MS5611 pressure samples in input")
+                if diagnostics["pressure_samples"]:
+                    raise ValueError("No valid full NAV-PVT epochs in input. Use --pressure-only to export "
+                                     f"the {diagnostics['pressure_samples']} recorded pressure sample(s).")
                 raise ValueError("No valid full NAV-PVT epochs in input")
             if pad is not None and pad.origin is None:
                 raise ValueError("--pad-ned requires a valid 3D GNSS fix labeled on-pad")
@@ -275,7 +387,8 @@ def main():
                     raise
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
-    print(f"{count} valid GNSS epochs written to {args.output}")
+    records = "pressure samples" if args.pressure_only else "valid GNSS epochs"
+    print(f"{count} {records} written to {args.output}")
     return 0 if count else 1
 
 if __name__ == "__main__":

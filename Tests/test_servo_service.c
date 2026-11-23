@@ -8,6 +8,7 @@
 static uint32_t tick;
 static Phase phase=CALIBRATION;
 static bool enabled;
+static bool estimator_fault;
 static int lock;
 static uint16_t pwm[4];
 uint32_t HAL_GetTick(void) { return tick; }
@@ -21,7 +22,7 @@ void servo_pwm_write(const uint16_t p[4],uint32_t stamp) {
 }
 void servo_pwm_enable(bool on) { enabled=on; }
 uint32_t servo_pwm_timeouts(void) { return 0; }
-bool estimator_control_sample(EstimatorControlSample *s) { *s=(EstimatorControlSample){0}; return false; }
+bool estimator_control_sample(EstimatorControlSample *s) { *s=(EstimatorControlSample){.faulted=estimator_fault}; return false; }
 void publish(Record *r) { (void)r; }
 void estimator_bench_mode(bool on) { (void)on; }
 bool pyro_hil_inhibit(bool on) { (void)on; return true; }
@@ -40,5 +41,15 @@ int main(void) {
     phase=LANDED; advance(); CHECK(!enabled);
     CHECK(flight_servo_request(3,10000,100)); advance(); CHECK(enabled);
     phase=RECOVERED; advance(); CHECK(!enabled && !lock);
+    phase=CALIBRATION;
+    CHECK(flight_servo_request(3,20000,1000));
+    for (unsigned n=0;n<20;n++) advance();
+    CHECK(pwm[0]>1520);
+    flight_roll_fault(); flight_actuator_service(tick*1000u);
+    for (unsigned i=0;i<4;i++) CHECK(pwm[i]==1520);
+    advance(); CHECK(pwm[0]==1520); /* Sensor recovery cannot revive a canceled lease. */
+    CHECK(flight_servo_request(3,20000,1000)); advance(); CHECK(pwm[0]>1520);
+    estimator_fault=true; advance(); CHECK(pwm[0]==1520);
+    estimator_fault=false; advance(); CHECK(pwm[0]==1520); /* Numerical fault also revokes the lease. */
     puts("Manual servo leases, channel routing, phase changes and landed PWM release passed");
 }

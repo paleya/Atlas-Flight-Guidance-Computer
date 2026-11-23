@@ -14,7 +14,7 @@ SPI_HandleTypeDef hspi2, hspi3;
 static TestTimer timer;
 TIM_HandleTypeDef htim2 = {.Instance=&timer};
 static unsigned conversion, last_read, sequence, normal_high_g, normal_mag;
-static bool bypass, measuring, temperature;
+static bool bypass, measuring, temperature, primary_offline, primary_silent;
 static Journal journal;
 static Record latest;
 
@@ -58,7 +58,8 @@ bool spi_read(SpiChip chip, uint8_t reg, uint8_t *data, unsigned length) {
         else { CHECK(reg == 0x87 && length == 1); data[0] = 100; }
     } else {
         CHECK(chip.cs == CS_LSM6DSV16B_Pin);
-        if (reg == 0x9e) data[0] = 3;
+        if (primary_offline) return false;
+        if (reg == 0x9e) data[0] = primary_silent ? 0 : 3;
         else CHECK(reg == 0xa0 && length == 14);
     }
     return true;
@@ -121,6 +122,29 @@ static void check_timers(void) {
     }
     CHECK(lsm_poll(UINT32_MAX) && latest.kind == IMU && (uint32_t)latest.value[7] == UINT32_MAX);
 }
+
+static void check_outage_file(void) {
+    FATFS volume;
+    FIL file;
+    char content[8192];
+    UINT size;
+    CHECK(f_mount(&volume, "0:", 1) == FR_OK);
+    CHECK(f_open(&file, "0:A0000001.CSV", FA_READ) == FR_OK);
+    CHECK(f_read(&file, content, sizeof content - 1, &size) == FR_OK && f_eof(&file));
+    CHECK(f_close(&file) == FR_OK && f_mount(NULL, "0:", 0) == FR_OK);
+    content[size] = 0;
+    CHECK(!strncmp(content, CSV_HEADER, strlen(CSV_HEADER)));
+    char *row = strtok(content + strlen(CSV_HEADER), "\r\n");
+    CHECK(row && strstr(row, ",gnss,fix=0 ok=0 "));
+    for (unsigned i=0; i<52; i++) {
+        row = strtok(NULL, "\r\n");
+        CHECK(row && strstr(row, " archive_only=1"));
+        if (i == 0) CHECK(strstr(row, ",adxl375,") && strstr(row, "read_count=961 overrun_reads=641"));
+        else if (i == 51) CHECK(strstr(row, ",mmc_temp,temp_raw=100 "));
+        else CHECK(strstr(row, ",mmc5983,mx_raw=131072 "));
+    }
+    CHECK(!strtok(NULL, "\r\n"));
+}
 int main(void) {
     test_card_format();
     CHECK(journal_open(&journal, false) == JOURNAL_READY && adxl_start());
@@ -133,6 +157,11 @@ int main(void) {
     CHECK(normal_high_g == 960 && journal_sync(&journal) == JOURNAL_FLUSHED);
     CHECK(journal.synced_rows == 960 && journal_close(&journal));
     check_card();
+    CHECK(journal_open(&journal, false) == JOURNAL_READY && journal.file_number == 1);
+    Record no_fix = {.kind=GNSS};
+    publish(&no_fix); /* Last receiver packet before silence. */
+    primary_offline = true;
+    CHECK(!lsm_poll(timer.CNT) && latest.kind == GNSS);
     CHECK(adxl_start()); /* Per-boot counts survive a device setup retry. */
     conversion += 10;
     CHECK(adxl_poll(SENSOR_ARCHIVE_ONLY));
@@ -144,7 +173,19 @@ int main(void) {
     }
     CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY));
     CHECK(latest.kind == MAG_TEMP && latest.value[0] == 100 && latest.value[1] == 1 && normal_mag == 0);
+    CHECK(journal_sync(&journal) == JOURNAL_FLUSHED && journal.synced_rows == 53 && journal_close(&journal));
+    check_outage_file();
+    primary_offline = false;
     check_timers();
+    /* A responsive bus with no data-ready conversions is a sensor failure. */
+    timer.CNT+=99000; primary_silent=true;
+    CHECK(lsm_poll(timer.CNT));
+    timer.CNT+=1000; CHECK(!lsm_poll(timer.CNT));
+    primary_silent=false; CHECK(lsm_poll(timer.CNT));
+    CHECK(!adxl_poll(SENSOR_NORMAL_READ));
+    conversion++; CHECK(adxl_poll(SENSOR_NORMAL_READ));
+    timer.CNT+=99000; CHECK(adxl_poll(SENSOR_NORMAL_READ));
+    timer.CNT+=1000; CHECK(!adxl_poll(SENSOR_NORMAL_READ));
     puts("FatFs readback: 960 distinct high-g rows, 640 flagged reads in one simulated second; archive-only sensors and unsigned timer boundaries passed.");
     return 0;
 }

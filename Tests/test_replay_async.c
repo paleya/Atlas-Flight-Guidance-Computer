@@ -45,6 +45,61 @@ static void same(void) {
             CHECK(memcmp(&live.history[ix].estimate,&reference.history[ix].estimate,sizeof(NavEstimate))==0);
     }
 }
+static void quarantine_replay(void) {
+    injecting=false; reset_after=0; worker=(NavReplayWorker){0}; init(&live); init(&reference);
+    live.filter.config.gate_gnss=reference.filter.config.gate_gnss=1e9f;
+    live.filter.x.v[0]=reference.filter.x.v[0]=219.0f;
+    live.history[0].estimate.x=live.filter.x;
+    reference.history[0].estimate.x=reference.filter.x;
+    uint32_t epoch=live.history[0].time_us;
+    EskfImu accelerating=rest; accelerating.lsm[0]=100.0f;
+    for (unsigned i=1;i<=30;i++) {
+        CHECK(nav_predict(&live,epoch+i*1000u,&accelerating)==ESKF_OK);
+        CHECK(nav_predict(&reference,epoch+i*1000u,&accelerating)==ESKF_OK);
+        if (i>20) {
+            CHECK(nav_baro(&live,101300)==ESKF_REJECTED);
+            CHECK(!live.history[live.head].observations[0].pressure_trusted);
+        }
+    }
+    const float position[3]={0}, velocity[3]={190,0,0};
+    const float variance[6]={1,1,1,0.0001f,0.0001f,0.0001f};
+    CHECK(nav_gnss_begin(&reference,epoch,position,velocity,variance)==ESKF_OK);
+    CHECK(nav_replay_advance(&reference,64)==ESKF_OK);
+    CHECK(nav_async_begin(&shared,&worker,generation,epoch,position,velocity,variance)==ESKF_OK);
+    CHECK(!worker.filter.baro_guard.blocked);
+    while (worker.active) {
+        EskfResult r=nav_async_advance(&shared,&worker,8);
+        CHECK(r==ESKF_OK || r==ESKF_BUSY);
+    }
+    same();
+    CHECK(live.filter.baro_guard.blocked);
+    /* A snapshot must rewind the dwell clock as well as x/P. */
+    init(&live); worker=(NavReplayWorker){0}; epoch=live.history[0].time_us;
+    live.filter.baro_guard=(BaroGuard){.blocked=true,.clear_s=0.5f};
+    live.history[0].estimate.baro_guard=live.filter.baro_guard;
+    CHECK(nav_predict(&live,epoch+1000u,&rest)==ESKF_OK);
+    const float zero[3]={0};
+    CHECK(nav_async_begin(&shared,&worker,generation,epoch,zero,zero,variance)==ESKF_OK);
+    CHECK(worker.filter.baro_guard.blocked && fabsf(worker.filter.baro_guard.clear_s-0.5f)<1e-6f);
+    CHECK(nav_async_advance(&shared,&worker,8)==ESKF_OK);
+    CHECK(live.filter.baro_guard.blocked && fabsf(live.filter.baro_guard.clear_s-0.501f)<1e-6f);
+    /* A low-speed estimate must still honor the observer's pressure exclusion. */
+    init(&live); init(&reference); worker=(NavReplayWorker){0}; epoch=live.history[0].time_us;
+    for (unsigned i=1;i<=20;i++) {
+        CHECK(nav_predict(&live,epoch+i*1000u,&rest)==ESKF_OK);
+        CHECK(nav_predict(&reference,epoch+i*1000u,&rest)==ESKF_OK);
+        if (i%5==0) CHECK(nav_baro_qualified(&live,101300,false)==ESKF_REJECTED);
+    }
+    CHECK(!live.filter.baro_guard.blocked);
+    CHECK(nav_gnss_begin(&reference,epoch,zero,zero,variance)==ESKF_OK);
+    CHECK(nav_replay_advance(&reference,64)==ESKF_OK);
+    CHECK(nav_async_begin(&shared,&worker,generation,epoch,zero,zero,variance)==ESKF_OK);
+    while (worker.active) {
+        EskfResult r=nav_async_advance(&shared,&worker,8);
+        CHECK(r==ESKF_OK || r==ESKF_BUSY);
+    }
+    same();
+}
 int main(void) {
     for (unsigned lag=35;lag<=60;lag+=25) {
         injecting=false; reset_after=0; worker=(NavReplayWorker){0}; init(&live); init(&reference);
@@ -86,6 +141,7 @@ int main(void) {
     EskfState saved=live.filter.x;
     CHECK(nav_async_advance(&shared,&worker,8)==ESKF_STALE);
     CHECK(memcmp(&saved,&live.filter.x,sizeof saved)==0 && !live.replay_active);
-    puts("Preemptible replay matches immediate fusion; reset, wrap and expiry remain transactional");
+    quarantine_replay();
+    puts("Preemptible replay matches immediate fusion; physical pressure quarantine survives rewind and commit");
     return 0;
 }

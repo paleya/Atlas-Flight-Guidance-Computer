@@ -13,6 +13,8 @@ extern ADC_HandleTypeDef hadc1, hadc3;
 extern IWDG_HandleTypeDef hiwdg1;
 
 void app_init(void);
+/* Capture RCC RSR once, before clearing sticky reset flags at startup. */
+void app_set_reset_flags(uint32_t flags);
 void app_supervisor(void);
 bool take_log_record(Record *result);
 bool recorder_log_drained(void);

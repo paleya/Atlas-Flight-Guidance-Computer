@@ -234,6 +234,8 @@ EskfResult eskf_predict(Eskf *f, const EskfImu *u) {
         f->work.c[i+12][i+12]+=f->config.accel_bias_var*u->dt;
     }
     if (!covariance_ok(f->work.c,f->work.a)) return ESKF_NUMERIC;
+    /* Both endpoints guard against entering/leaving the quarantine in one tick. */
+    baro_guard_step(&f->baro_guard,fmaxf(norm(f->x.v),norm(next.v)),u->dt);
     f->x=next; f->high_g=high;
     memcpy(f->p,f->work.c,sizeof f->p);
     return ESKF_OK;
@@ -316,6 +318,7 @@ EskfResult eskf_baro(Eskf *f, float pressure) {
     if (!f) return ESKF_INVALID;
     if (!f->aligned) return ESKF_NOT_READY;
     if (!isfinite(pressure) || pressure<10000.0f || pressure>120000.0f) return ESKF_INVALID;
+    if (!baro_guard_step(&f->baro_guard,norm(f->x.v),0.0f)) return ESKF_REJECTED;
     float height=287.05f*f->temperature_ref_k/ESKF_GRAVITY*logf(f->pressure_ref_pa/pressure);
     float v=fmaxf(0.0f,(norm(f->x.v)-260.0f)/40.0f);
     float variance=f->config.baro_var*(1.0f+f->config.baro_transonic_gain*v*v);
@@ -345,5 +348,9 @@ EskfResult eskf_gnss(Eskf *f, const float position[3], const float velocity[3], 
     float y[6]; memset(f->work.h,0,sizeof f->work.h);
     for (unsigned i=0; i<3; i++) { y[i]=position[i]-f->x.p[i]; y[i+3]=velocity[i]-f->x.v[i]; }
     for (unsigned i=0; i<6; i++) f->work.h[i][i]=1.0f;
-    return update(f,6,y,variance,f->config.gate_gnss);
+    float previous_speed=norm(f->x.v);
+    EskfResult result=update(f,6,y,variance,f->config.gate_gnss);
+    if (result==ESKF_OK)
+        baro_guard_step(&f->baro_guard,fmaxf(previous_speed,norm(f->x.v)),0.0f);
+    return result;
 }

@@ -15,6 +15,11 @@ static HilSettings settings;
 static RollController controller;
 static bool running,interlocked;
 static uint32_t applied_reference;
+/* Session IDs are random, not ordered. Retain every successful START for the
+ * boot instead of forgetting old leases as command reply caches rotate. A
+ * bounded table fails closed when full; it never evicts a replay tombstone. */
+static uint32_t used_sessions[32];
+static unsigned used_count;
 
 bool hil_enabled(void) {
     taskENTER_CRITICAL(); bool active=settings.enabled || running || interlocked; taskEXIT_CRITICAL(); return active;
@@ -31,11 +36,14 @@ const char *hil_request(HilOperation op,uint32_t id,uint32_t value,const int32_t
     else if (current_phase()!=CALIBRATION) result="STATE";
     else if (op==HIL_START) {
         bool valid=id && id!=settings.session && a && scenario((int32_t)value,a[0]) && a[1]>0 && a[1]<=30000;
+        for (unsigned i=0;i<used_count;i++) if (used_sessions[i]==id) valid=false;
         for (unsigned i=0;valid && i<4;i++) valid=a[i+2]==1 || a[i+2]==-1;
         if (settings.enabled || running || interlocked) result="HIL_ACTIVE";
         else if (!valid) result="RANGE";
+        else if (used_count==sizeof used_sessions/sizeof *used_sessions) result="HIL_SESSION_LIMIT";
         else if (!pyro_hil_inhibit(true)) result="DISARM_FIRST";
         else {
+            used_sessions[used_count++]=id;
             interlocked=true;
             settings=(HilSettings){.session=id,.until_ms=now+HIL_LEASE_MS,.enabled=true,
                 .speed_mm_s=(int32_t)value,.altitude_mm=a[0],.limit_mdeg=a[1],.source=source};

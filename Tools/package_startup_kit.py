@@ -1,5 +1,6 @@
 """Bundle validated prebuilt images, uploader, dashboard and startup guides."""
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import zipfile
 
 from firmware import verify
@@ -7,8 +8,22 @@ from firmware import verify
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_kit(destination, contents):
+    """Publish the archive only after every member has been written and checked."""
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        candidate = Path(staging) / destination.name
+        with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for name, data in contents:
+                archive.writestr(name, data)
+        with zipfile.ZipFile(candidate) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("Startup kit CRC verification failed")
+        candidate.replace(destination)
+
+
 def main():
-    files = [ROOT / "Flash.ps1", ROOT / "Tools/firmware.py", ROOT / "Docs/System-Audit.md"]
+    files = [ROOT / "Flash.ps1", ROOT / "Tools/firmware.py", ROOT / "Docs/System-Audit.md",
+             ROOT / "Docs/Apogee-Pressure-Review.md", ROOT / "Docs/Resilience-Audit.md"]
     for role in ("flight", "ground"):
         manifest = ROOT / "build/deploy" / role / "manifest.json"
         info = verify(manifest, role)
@@ -60,19 +75,20 @@ The manifests validate image integrity; they are not signed authentication.
 Bundled third-party notices retain their original Sensors/Core/Logging paths.
 
 SOFTWARE VERIFIED; HARDWARE COMMISSIONING STILL REQUIRED
+Read Docs/Resilience-Audit.md for the latest failure-path changes and limits.
+Reset returns to Calibration with deployment disarmed; flight state is not restored.
+HIL permits at most 32 successful sessions per boot. Old queued operator commands
+expire, and a stalled browser write disconnects rather than building a backlog.
 Read Docs/System-Audit.md for audit findings, test evidence and remaining checks.
+Read Docs/Apogee-Pressure-Review.md for current apogee confirmation, pressure
+quarantine and confirmation-delay limits. It supersedes earlier flight-reference
+pressure/apogee descriptions. Software exclusion is not supersonic hardware qualification.
 No physical board was programmed or boot-tested during kit preparation.
 Flight and HIL share the approved mirrored CFD model for negative commands.
 Autonomous roll remains neutral pending measured servo directions.
 Manual servo/deployment functions are real outputs, subject to firmware gating.
 """
-    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("START-HERE.txt", readme)
-        for name, data in contents:
-            archive.writestr(name, data)
-    with zipfile.ZipFile(destination) as archive:
-        if archive.testzip() is not None:
-            raise ValueError("Startup kit CRC verification failed")
+    write_kit(destination, [("START-HERE.txt", readme), *contents])
     print(f"Verified kit: {destination} ({destination.stat().st_size} bytes)")
 
 

@@ -36,8 +36,16 @@ bool ms_start(void) {
     return command(0x58);
 }
 bool ms_poll(void) {
-    if ((int32_t)(HAL_GetTick() - deadline) < 0) {
+    uint32_t now = HAL_GetTick();
+    if ((int32_t)(now - deadline) < 0) {
         return true;
+    }
+    /* A completed ADC conversion does not become new again after this task was
+     * blocked. Discard the whole pair and start with a fresh temperature sample. */
+    if (now - deadline > 100u) {
+        reading_pressure = false;
+        deadline = now + 10;
+        return command(0x58);
     }
     uint8_t bytes[3];
     if (!read_data(0, bytes, 3)) {
@@ -49,8 +57,11 @@ bool ms_poll(void) {
         if (!ms_compensate(prom, raw, d2, &r.value[2], &r.value[3])) {
             return false;
         }
-        estimator_pressure(&r,__HAL_TIM_GET_COUNTER(&htim2));
+        uint32_t sample_us=__HAL_TIM_GET_COUNTER(&htim2);
+        /* Qualify the physical observation once before ESKF mailbox delivery.
+           Preserve acquisition time across observer/record processing. */
         publish_pressure(&r);
+        estimator_pressure(&r,sample_us);
     } else {
         d2 = raw;
     }

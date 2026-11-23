@@ -10,14 +10,14 @@ typedef struct {
 /* Schema 1 preserves sensor register/report axes, SH-2 quaternion order and
  * receiver N/E/D components. Desktop body-axis projections use Core/BOARD.md. */
 static const Schema schema[KIND_COUNT] = {
-    [BOOT] = {"boot", {"schema", "role"}},
+    [BOOT] = {"boot", {"schema", "role", "reset_flags"}},
     [IMU] = {"lsm6", {"temp_raw", "gx_raw", "gy_raw", "gz_raw", "ax_raw", "ay_raw", "az_raw", "sample_us32"}},
     [HIGH_G] = {"adxl375", {"ax_raw", "ay_raw", "az_raw", "read_count", "overrun_reads", "archive_only"}},
     [MAGNETIC] = {"mmc5983", {"mx_raw", "my_raw", "mz_raw", "archive_only"}},
     [MAG_TEMP] = {"mmc_temp", {"temp_raw", "archive_only"}},
     [PRESSURE] = {"ms5611",
                   {"d1", "d2", "pressure_pa", "temp_centi_c", "reference_pa", "relative_mm",
-                   "relative_valid", "filtered_mm"}},
+                   "relative_valid", "filtered_mm", "filtered_valid", "pressure_trusted", "tilt_over"}},
     [PRESSURE_PROM] = {"ms5611_prom", {"c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7"}},
     [BNO_ACCEL] = {"bno_accel", {"x_raw", "y_raw", "z_raw", "quality", "sensor_us"}},
     [BNO_GYRO] = {"bno_gyro", {"x_raw", "y_raw", "z_raw", "temp_raw", "quality", "sensor_us"}},
@@ -68,10 +68,10 @@ static const Schema schema[KIND_COUNT] = {
     [SD_STATUS] = {"sd", {"online", "file_no", "file_bytes", "file_rows", "last_seq",
                          "pending_rows", "batch_bytes", "sync_ms", "peak_sync_ms", "finalized"}},
     [APOGEE_REPORT] = {"apogee_report", {"peak_relative_mm", "velocity_valid", "fix_age_ms",
-                                         "vn_mm_s", "ve_mm_s", "vd_mm_s"}},
+                                         "vn_mm_s", "ve_mm_s", "vd_mm_s", "peak_complete"}},
     [RAIL_CHECK] = {"rail_check", {"rail3v3", "rail8v4", "rail5v", "vin"}},
     [CAMERA_STATUS] = {"camera", {"connected", "features", "desired", "status", "assumed"}},
-    [FLIGHT_STATUS] = {"flight_status", {"current"}},
+    [FLIGHT_STATUS] = {"flight_status", {"current", "gnss_fix_ok", "gnss_fix_age_ms", "pressure_trusted", "tilt_over"}},
     [LAST_LOCATION] = {"last_location", {"fix", "ok", "sv", "lat_e7", "lon_e7", "msl_mm", "fix_age_ms"}},
     [CALIBRATION_CHECK] = {"sensor_check", {"lsm6", "adxl375", "mmc5983", "ms5611", "bno085", "gnss"}}};
 
@@ -136,6 +136,8 @@ size_t record_csv(const Record *r, char *out, size_t cap) {
         for (size_t i = 0; i < RECORD_WORDS && schema[r->kind].fields[i]; i++) {
             const char *field = schema[r->kind].fields[i];
             if (r->kind == PPS || r->kind == HEALTH || r->kind == SD_STATUS ||
+                r->kind == ESTIMATOR_STATUS || r->kind == ESTIMATOR_TIMING ||
+                (r->kind == ROLL_CONTROL && i == 11) ||
                 strcmp(field, "sensor_us") == 0 || strcmp(field, "sample_us32") == 0 ||
                 (r->kind == HIGH_G && (i == 3 || i == 4))) {
                 n = snprintf(out + used, cap - used, "%s%s=%" PRIu32, i ? " " : "", field,

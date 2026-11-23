@@ -23,6 +23,13 @@ static uint8_t checksum(const uint8_t *bytes, unsigned length) {
 }
 static void receive_info(uint32_t now) {
     uint8_t byte;
+    /* A new reply in this poll must not renew an already expired mode assumption. */
+    if (connected && now - last_reply > 3000) {
+        connected = false;
+        confirmed = false;
+        features = 0;
+        assumed = manual = UNKNOWN;
+    }
     if (now - last_query > 350) awaiting = false;
     for (unsigned n = 0; n < 64 && serial_pop(PORT_CAMERA, &byte); n++) {
         if (!awaiting || (!used && byte != 0xcc)) continue;
@@ -46,12 +53,6 @@ static void receive_info(uint32_t now) {
             used -= next;
             memmove(reply, reply + next, used);
         }
-    }
-    if (connected && now - last_reply > 3000) {
-        connected = false;
-        confirmed = false;
-        features = 0;
-        assumed = manual = UNKNOWN;
     }
 }
 static bool direct(VideoMode wanted) {

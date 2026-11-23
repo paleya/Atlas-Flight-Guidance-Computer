@@ -1,4 +1,4 @@
-import {position} from './protocol.mjs';
+import {chartValue, position} from './protocol.mjs';
 
 function plot(canvas, points, label, equalAxes = false) {
   const w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
@@ -77,28 +77,26 @@ function plot(canvas, points, label, equalAxes = false) {
 }
 export function drawCharts(samples, end, series, historyCanvas, trackCanvas) {
   const records = samples.slice(0, end + 1), history = [], track = [];
-  let lastMeasurement = -1, lastFix = -1, origin = null, lastGpsMs = null, lastMeasurementMs = null;
+  let lastMeasurement = -1, lastFix = -1, origin = null;
   let gap = false, historyGap = false;
-  let previousSegment;
+  let previousSegment, previousChartSegments;
   for (const entry of records) {
     if (previousSegment !== undefined && previousSegment !== entry.gnssSegment) {
       gap = true;
       if (series !== 'relative' && series !== 'estimated') historyGap = true;
     }
     previousSegment = entry.gnssSegment;
+    if (previousChartSegments) {
+      if (previousChartSegments.track !== entry.chartSegments.track) gap = true;
+      if (previousChartSegments[series] !== entry.chartSegments[series]) historyGap = true;
+    }
+    previousChartSegments = entry.chartSegments;
     const s = entry.latest, obs = series === 'estimated' ? s.estimated_motion : series === 'relative' ? s.ms5611 : (s.estimate || s.gnss);
     if (obs && obs.seq !== lastMeasurement) {
       lastMeasurement = obs.seq;
-      const fix = series === 'relative' ? null : position(obs);
-      const y = series === 'estimated' ? (obs.v.valid === 1 ? -obs.v.pd_mm / 1000 : null) : series === 'relative' ?
-          (obs.v.relative_valid === 1 ? obs.v.relative_mm / 1000 : null) :
-          (series === 'filtered' ? obs.v.filtered_msl_m : fix?.[series]);
+      const y = chartValue(obs, series);
       if (Number.isFinite(y)) {
-        history.push([
-          obs.ms / 1000, y,
-          historyGap || (lastMeasurementMs !== null && obs.ms - lastMeasurementMs > 4000)
-        ]);
-        lastMeasurementMs = obs.ms;
+        history.push([obs.ms / 1000, y, historyGap]);
         historyGap = false;
       } else
         historyGap = true;
@@ -117,9 +115,8 @@ export function drawCharts(samples, end, series, historyCanvas, trackCanvas) {
     const deltaLon = ((p.lon - origin.lon + 540) % 360) - 180;
     track.push([
       deltaLon * 111320 * Math.cos(origin.lat * Math.PI / 180), (p.lat - origin.lat) * 111320,
-      gap || (lastGpsMs !== null && gps.ms - lastGpsMs > 4000)
+      gap
     ]);
-    lastGpsMs = gps.ms;
     gap = false;
   }
   plot(historyCanvas, history, 'Waiting for measurements');

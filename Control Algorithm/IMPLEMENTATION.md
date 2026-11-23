@@ -75,6 +75,9 @@ optional callback subtracts signed total-vehicle roll damping before that divide
 no damping coefficients were supplied, so it is absent by default.
 
 The controller conditions AGL to 0..2200 m and speed to 20..320 m/s as specified.
+Actual AGL outside 0..2200 m or actual speed above 320 m/s independently inhibits
+output. The conditioned diagnostic inputs cannot turn an unsupported operating
+point into permission to actuate.
 The supplied-model adapter then converts AGL to MSL using the first valid On-Pad
 NAV-PVT `hMSL`, independently of the ellipsoid altitude used for NED conversion.
 It rejects conditioned values outside the source's environmental domain. Thus
@@ -201,6 +204,11 @@ also remains active. Start refuses armed/busy deployment; a service-level inhibi
 blocks arming/firing throughout HIL and never restores prior arming afterward.
 Normal manual-servo, setup, zero, initial-state and On-Pad commands are excluded.
 RAM-only signs/settings expire with the session and do not qualify flight signs.
+Every successful session ID remains retired for the rest of the boot, including
+after reset of the control subsystem. The bounded table permits 32 HIL sessions
+per boot and then rejects Start with `HIL_SESSION_LIMIT` until a power restart;
+it never evicts an old ID to permit replay. Manual servo leases are also canceled
+on a motion fault, so a recovered sensor cannot resume an old bench movement.
 
 PPS uses existing TIM2 hardware capture at IRQ priority 0. IMU EXTI timestamps at
 priority 1 and pends a software-only TIM6/DAC interrupt at priority 5 to wake the

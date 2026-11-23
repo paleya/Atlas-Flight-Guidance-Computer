@@ -15,8 +15,8 @@
 <section class="timeline" id="timeline" hidden><label for="scrub">Replay position</label><input type="range" id="scrub" min="0" value="0"><output id="replay-time">—</output></section>
 <section class="metrics" aria-label="Flight summary">
 <article><h2>Flight phase</h2><strong id="phase">—</strong><small id="clock">Uptime unavailable</small></article>
-<article><h2 id="alt-label">GNSS altitude</h2><strong><span id="alt">—</span><em>m</em></strong><small id="alt-source">Mean sea level</small></article>
-<article><h2>3D speed</h2><strong><span id="speed">—</span><em>m/s</em></strong><small id="speed-source">GNSS velocity magnitude</small></article>
+<article><h2 id="alt-label">Altitude</h2><strong><span id="alt">—</span><em>m</em></strong><small id="alt-source">No fresh altitude source</small></article>
+<article><h2>3D speed</h2><strong><span id="speed">—</span><em>m/s</em></strong><small id="speed-source">No fresh speed source</small></article>
 <article><h2>GNSS position</h2><strong class="position" id="coords">—</strong><small id="fix">Waiting for a fix</small></article>
 </section>
 <details id="receiver" class="receiver" hidden>
@@ -38,8 +38,8 @@
 <th scope="col">Azimuth (°)</th><th scope="col">Elevation (°)</th></tr></thead>
 <tbody id="vector-readings"></tbody></table></div></section>
 <section id="onboard-vectors" class="panel vectors" hidden>
-<div class="panel-head"><h2>Onboard state estimate</h2><span class="muted">North–East–Down · launch pad origin</span></div>
-<div class="scroll"><table><thead><tr><th>Quantity</th><th>North</th><th>East</th><th>Down</th><th>Magnitude</th><th>Azimuth (rad)</th><th>Elevation (rad)</th></tr></thead>
+<div class="panel-head"><h2>Onboard state estimate</h2><span class="muted" id="onboard-status"></span></div>
+<div class="scroll" id="onboard-table"><table><thead><tr><th>Quantity</th><th>North</th><th>East</th><th>Down</th><th>Magnitude</th><th>Azimuth (rad)</th><th>Elevation (rad)</th></tr></thead>
 <tbody id="onboard-readings"></tbody></table></div><p class="panel-note" id="onboard-angular"></p></section>
 <details id="body-vectors" class="receiver vectors" hidden>
 <summary>Body-frame sensor readings · Atlas sensor layout</summary>

@@ -3,6 +3,7 @@
 #include <math.h>
 
 static AtlasBno085 hub;
+static uint32_t last_report_ms[4];
 void bno_irq(void) {
     AtlasBno085_OnInterrupt(&hub);
 }
@@ -40,6 +41,7 @@ static void receive_report(void *context, const sh2_SensorValue_t *s) {
     default:
         return;
     }
+    last_report_ms[r.kind - BNO_ACCEL] = HAL_GetTick();
     publish(&r);
 }
 
@@ -51,11 +53,22 @@ int bno_start(void) {
     for (unsigned i = 0; result == ATLAS_OK && i < sizeof(ids) / sizeof(*ids); i++) {
         result = AtlasBno085_EnableReport(&hub, ids[i], 50000, 0);
     }
+    for (unsigned i = 0; i < 4; i++) last_report_ms[i] = HAL_GetTick();
     if (result != ATLAS_OK) {
         AtlasBno085_Deinit(&hub);
     }
     return result;
 }
 int bno_poll(void) {
-    return AtlasBno085_Service(&hub);
+    AtlasStatus result = AtlasBno085_Service(&hub);
+    if (result == ATLAS_OK) {
+        for (unsigned i = 0; i < 4; i++) {
+            if (HAL_GetTick() - last_report_ms[i] >= 1000u) {
+                result = ATLAS_ERROR_TIMEOUT;
+                break;
+            }
+        }
+    }
+    if (result != ATLAS_OK) AtlasBno085_Deinit(&hub);
+    return result;
 }

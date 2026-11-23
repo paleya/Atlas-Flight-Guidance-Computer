@@ -32,12 +32,13 @@ DSTATUS disk_status(BYTE drive) {
     return initialized ? 0 : STA_NOINIT;
 }
 DSTATUS disk_initialize(BYTE drive) {
-    if (drive || !inserted()) {
+    if (drive) return STA_NOINIT;
+    initialized = false;
+    if (!inserted()) {
         return STA_NOINIT;
     }
-    initialized = false;
     if (hsd1.Instance == SDMMC1) {
-        HAL_SD_DeInit(&hsd1);
+        if (HAL_SD_DeInit(&hsd1) != HAL_OK) return STA_NOINIT;
     }
     hsd1.Instance = SDMMC1;
     hsd1.Init.ClockEdge = SDMMC_CLOCK_EDGE_RISING;
@@ -62,6 +63,8 @@ DRESULT disk_read(BYTE drive, BYTE *dst, DWORD sector, UINT n) {
     if (disk_status(drive)) {
         return RES_NOTRDY;
     }
+    if (sector >= hsd1.SdCard.LogBlockNbr || n > hsd1.SdCard.LogBlockNbr - sector)
+        return RES_PARERR;
     return finish(HAL_SD_ReadBlocks(&hsd1, dst, sector, n, 500));
 }
 DRESULT disk_write(BYTE drive, const BYTE *src, DWORD sector, UINT n) {
@@ -71,9 +74,12 @@ DRESULT disk_write(BYTE drive, const BYTE *src, DWORD sector, UINT n) {
     if (disk_status(drive)) {
         return RES_NOTRDY;
     }
+    if (sector >= hsd1.SdCard.LogBlockNbr || n > hsd1.SdCard.LogBlockNbr - sector)
+        return RES_PARERR;
     return finish(HAL_SD_WriteBlocks(&hsd1, (uint8_t *)src, sector, n, 500));
 }
 DRESULT disk_ioctl(BYTE drive, BYTE cmd, void *arg) {
+    if (cmd != CTRL_SYNC && !arg) return RES_PARERR;
     if (disk_status(drive)) {
         return RES_NOTRDY;
     }

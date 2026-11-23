@@ -13,17 +13,22 @@
 typedef struct {
     char input[LINE_CAPACITY], output[LINE_CAPACITY];
     size_t index, length;
-    bool blocked;
+    bool blocked, fail_next_write;
+    bool aged, advance_tick;
+    uint32_t received_at;
+    size_t drop_after;
 } Cable;
 static Cable cable[PORT_COUNT];
 static Record latest[KIND_COUNT];
 static Phase phase = CALIBRATION;
 static uint32_t tick;
 static uint32_t sequence;
-static unsigned beeps, mirrored;
+static unsigned beeps, mirrored, mirror_drops;
+static bool mirror_full;
 static unsigned servo_requests,pyro_requests;
 static bool hil_active;
 static unsigned hil_requests;
+static uint32_t receive_drops[PORT_COUNT];
 bool hil_enabled(void) { return hil_active; }
 const char *hil_request(HilOperation op,uint32_t id,uint32_t value,const int32_t args[6],unsigned source) {
     (void)id; (void)value; (void)args; (void)source; hil_requests++;
@@ -45,8 +50,22 @@ static void feed(Port port, const char *payload) {
     Cable *c = &cable[port];
     CHECK(c->index == c->length);
     c->index = 0;
+    c->aged = false;
+    c->advance_tick = false;
+    c->drop_after = 0;
     c->length = frame_encode(payload, c->input, sizeof c->input);
     CHECK(c->length);
+}
+/* A sender with a different encoder can put reserved bytes behind a valid CRC. */
+static void feed_unchecked_radio(const char *payload, const char *ending) {
+    Cable *c = &cable[PORT_RADIO];
+    char wire[LINE_CAPACITY + 3];
+    int n = snprintf(wire, sizeof wire, "@%s*%04X%s", payload,
+                     (unsigned)frame_crc(payload, strlen(payload)), ending);
+    CHECK(c->index == c->length && n > 0 && (size_t)n <= sizeof c->input);
+    memcpy(c->input, wire, (size_t)n);
+    c->index = 0;
+    c->length = (size_t)n;
 }
 static void poll(uint32_t ms) {
     tick = ms;
@@ -57,13 +76,23 @@ bool serial_pop(Port port, uint8_t *value) {
     Cable *c = &cable[port];
     if (c->index == c->length) return false;
     *value = (uint8_t)c->input[c->index++];
+    if (c->drop_after && c->index == c->drop_after) receive_drops[port]++;
     return true;
+}
+bool serial_pop_timed(Port port, uint8_t *value, uint32_t *received_ms) {
+    if (cable[port].advance_tick) tick=cable[port].received_at;
+    *received_ms=cable[port].aged ? cable[port].received_at : tick;
+    return serial_pop(port,value);
 }
 bool serial_writable(Port port) {
     return !cable[port].blocked && !cable[port].output[0];
 }
 bool serial_write(Port port, const uint8_t *bytes, size_t length) {
     if (!serial_writable(port)) return false;
+    if (cable[port].fail_next_write) {
+        cable[port].fail_next_write = false;
+        return false;
+    }
     if (port == PORT_CAMERA) {
         CHECK(length <= sizeof cable[port].output);
         memcpy(cable[port].output, bytes, length);
@@ -77,7 +106,7 @@ bool serial_write(Port port, const uint8_t *bytes, size_t length) {
     return true;
 }
 void serial_rearm(void) {}
-uint32_t serial_drops(Port port) { (void)port; return 0; }
+uint32_t serial_drops(Port port) { return receive_drops[port]; }
 uint64_t uptime_ms(void) { return tick; }
 void publish(Record *r) {
     r->sequence = ++sequence;
@@ -107,12 +136,16 @@ void set_objective_time(uint64_t utc, int source, uint32_t id) {
     (void)utc; (void)source; (void)id;
 }
 bool ground_log_row(const char *row) {
+    if (mirror_full) {
+        ++mirror_drops;
+        return false;
+    }
     CHECK(strlen(row) < sizeof mirror_row);
     strcpy(mirror_row, row);
     mirrored++;
     return true;
 }
-uint32_t ground_log_drops(void) { return 0; }
+uint32_t ground_log_drops(void) { return mirror_drops; }
 bool sd_is_open(void) { return true; }
 
 static void recorder_link(void) {
@@ -157,16 +190,29 @@ static void recorder_link(void) {
     latest[GNSS].pvt[21] = 1;
     poll(3000);
     CHECK(strstr(cable[PORT_RADIO].output, ",nav_track,fix=3") && strstr(cable[PORT_RADIO].output, "ve_mm_s="));
+    /* Compact airborne height must retain qualification and use the filtered
+     * height, never a shock-contaminated raw pressure altitude. */
+    latest[PRESSURE] = (Record){.sequence = 31, .phase = phase, .kind = PRESSURE};
+    latest[PRESSURE].value[5] = 99000;
+    latest[PRESSURE].value[6] = 1;
+    latest[PRESSURE].value[7] = 88000;
+    latest[PRESSURE].value[8] = 0;
+    poll(3010);
+    CHECK(strstr(cable[PORT_RADIO].output, ",height,relative_mm=88000 relative_valid=0"));
+    latest[PRESSURE].sequence++;
+    latest[PRESSURE].value[8] = 1;
+    poll(3510);
+    CHECK(strstr(cable[PORT_RADIO].output, ",height,relative_mm=88000 relative_valid=1"));
     phase = DESCENT;
     latest[APOGEE_REPORT] = (Record){.sequence = 35, .phase = APOGEE, .kind = APOGEE_REPORT,
                                      .value = {40000, 1, 300, 9000}};
     cable[PORT_USB].blocked = true;
-    poll(3100);
+    poll(3610);
     CHECK(strstr(cable[PORT_RADIO].output, ",apogee,apogee_report,peak_relative_mm=40000"));
-    poll(3200);
+    poll(3710);
     CHECK(!cable[PORT_RADIO].output[0]);
     cable[PORT_USB].blocked = false;
-    poll(3300);
+    poll(3810);
     CHECK(strstr(cable[PORT_USB].output, "vn_mm_s=9000") && !cable[PORT_RADIO].output[0]);
     phase = LANDED;
     latest[PHASE_CHANGE] = (Record){.sequence = 40, .phase = phase, .kind = PHASE_CHANGE,
@@ -201,11 +247,34 @@ static void recorder_link(void) {
     feed(PORT_RADIO,"C1,206,HIL_SET,201,150000,800000"); poll(10030);
     CHECK(hil_requests==2 && !strcmp(cable[PORT_RADIO].output,"A1,206,OK"));
     feed(PORT_USB,"C1,207,HIL_STOP"); poll(10040); CHECK(!hil_active && hil_requests==3);
+    for (unsigned n=0;n<24;n++) {
+        char ping[64]; snprintf(ping,sizeof ping,"C1,%u,HIL_PING,201",300+n);
+        feed(PORT_RADIO,ping); poll(10041);
+    }
+    unsigned calls = hil_requests;
     feed(PORT_RADIO,"C1,201,HIL_START,200000,700000,10000,1,-1,1,-1"); poll(10050);
-    CHECK(!hil_active && hil_requests==3); /* Cached START ack must not restart after Stop. */
+    CHECK(!hil_active && hil_requests==calls); /* Keepalives cannot evict cached START. */
     phase=RECOVERED;
     feed(PORT_USB,"C1,208,HIL_STOP"); poll(10060);
     CHECK(!strcmp(cable[PORT_USB].output,"A1,208,OK"));
+    phase=CALIBRATION;
+    for (unsigned p=0;p<2;p++) {
+        Port port=p ? PORT_USB : PORT_RADIO;
+        feed(port,"C1,500,SERVO,3,1000,1000");
+        cable[port].aged=true; cable[port].received_at=11000;
+        poll(12000+p);
+        CHECK(!strcmp(cable[port].output,"A1,500,EXPIRED") && servo_requests==1);
+        feed(port,"C1,501,PYRO_DISARM");
+        cable[port].aged=true; cable[port].received_at=11000;
+        unsigned before=pyro_requests; poll(12010+p);
+        CHECK(!strcmp(cable[port].output,"A1,501,OK") && pyro_requests==before+1);
+    }
+    /* An IRQ can capture the next millisecond after link_poll's time snapshot. */
+    feed(PORT_USB,"C1,502,BEEP,4800,150");
+    cable[PORT_USB].aged=cable[PORT_USB].advance_tick=true;
+    cable[PORT_USB].received_at=13001; unsigned before=beeps;
+    poll(13000);
+    CHECK(!strcmp(cable[PORT_USB].output,"A1,502,QUEUED") && beeps==before+1);
 }
 static void camera_info(const uint8_t *response, size_t length) {
     Cable *cam = &cable[PORT_CAMERA];
@@ -259,10 +328,18 @@ static void camera_link(bool toggle) {
     CHECK(!strcmp(cable[PORT_RADIO].output, "A1,37,OK"));
     poll(84);
     CHECK(!cam->output[0] && !cable[PORT_RADIO].output[0]);
-    poll(5000);
+    /* A valid reply can arrive on the first poll after the old session expires. */
+    poll(3010);
+    CHECK(!memcmp(cam->output, probe, sizeof probe) && latest[CAMERA_STATUS].value[0]);
+    camera_info(info, sizeof info);
+    poll(3030);
+    CHECK(latest[CAMERA_STATUS].value[0]);
+    if (toggle) CHECK(!cam->output[0] && latest[CAMERA_STATUS].value[3] == 4);
+    else CHECK(!memcmp(cam->output, stop, sizeof stop));
+    poll(7000);
     CHECK(!memcmp(cam->output, probe, sizeof probe) && !latest[CAMERA_STATUS].value[0]);
     camera_info(info, sizeof info);
-    poll(5002);
+    poll(7002);
     if (toggle) CHECK(!cam->output[0] && latest[CAMERA_STATUS].value[3] == 4);
     else CHECK(!memcmp(cam->output, stop, sizeof stop));
 }
@@ -287,8 +364,163 @@ static void ground_link(void) {
     feed(PORT_USB,"C1,301,HIL_START,200000,700000,10000,1,-1,1,-1"); poll(1210);
     CHECK(!strcmp(cable[PORT_RADIO].output,"C1,301,HIL_START,200000,700000,10000,1,-1,1,-1"));
     CHECK(!hil_requests); /* The ground MCU forwards; it never starts its own test. */
+
+    /* A busy USB endpoint at the status deadline must not consume the report. */
+    feed(PORT_RADIO, data);
+    poll(2200);
+    CHECK(!strcmp(cable[PORT_USB].output, data) && mirrored == 2);
+    cable[PORT_USB].blocked = true;
+    poll(2201);
+    CHECK(!cable[PORT_USB].output[0]);
+    cable[PORT_USB].blocked = false;
+    cable[PORT_USB].fail_next_write = true;
+    poll(2202);
+    CHECK(!cable[PORT_USB].output[0]);
+    poll(2203);
+    CHECK(!strcmp(cable[PORT_USB].output, "G1,2,1,0,0,1,-1"));
+    poll(2204);
+    CHECK(!cable[PORT_USB].output[0]);
+
+    const char *invalid[] = {"D1,broken\rrow", "D1,extra*delimiter", "D1,broken\trow"};
+    for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        feed_unchecked_radio(invalid[i], "\n");
+        poll(2300 + i);
+        CHECK(!cable[PORT_USB].output[0] && mirrored == 2);
+        char wire[LINE_CAPACITY];
+        CHECK(!frame_encode(invalid[i], wire, sizeof wire));
+    }
+    char limit[LINE_CAPACITY];
+    memset(limit, 'a', sizeof limit);
+    memcpy(limit, "D1,", 3);
+    limit[LINE_CAPACITY - 7] = 0; /* One byte beyond the protocol limit. */
+    feed_unchecked_radio(limit, "\n");
+    poll(2310);
+    poll(2311);
+    CHECK(!cable[PORT_USB].output[0] && mirrored == 2);
+    limit[LINE_CAPACITY - 8] = 0;
+    feed_unchecked_radio(limit, "\r\n");
+    poll(2312);
+    poll(2313);
+    CHECK(!strcmp(cable[PORT_USB].output, limit) && !strcmp(mirror_row, limit + 3));
+    CHECK(mirrored == 3 && bridge_rx_frames() == 3);
+    poll(3300);
+    CHECK(!strcmp(cable[PORT_USB].output, "G1,3,5,0,0,1,-1"));
+
+    /* USB backpressure and a full mirror queue are independently reported. */
+    cable[PORT_USB].blocked = true;
+    for (unsigned i = 0; i < 7; ++i) {
+        feed(PORT_RADIO, data);
+        poll(3310 + i);
+    }
+    CHECK(mirrored == 10);
+    cable[PORT_USB].blocked = false;
+    for (unsigned i = 0; i < 6; ++i) {
+        poll(3320 + i);
+        CHECK(!strcmp(cable[PORT_USB].output, data));
+    }
+    poll(3326);
+    CHECK(!cable[PORT_USB].output[0]);
+    mirror_full = true;
+    feed(PORT_RADIO, data);
+    poll(3330);
+    CHECK(!strcmp(cable[PORT_USB].output, data) && mirrored == 10);
+    poll(4300);
+    CHECK(!strcmp(cable[PORT_USB].output, "G1,11,5,1,1,1,-1"));
+
+    /* No delayed arming/test backlog may run after a radio outage or Stop. */
+    cable[PORT_RADIO].blocked = true;
+    feed(PORT_USB,"C1,401,PYRO_ARM"); poll(4400);
+    feed(PORT_USB,"C1,402,PYRO_FIRE,1"); poll(4401);
+    feed(PORT_USB,"C1,403,PYRO_DISARM"); poll(4402);
+    cable[PORT_RADIO].blocked = false; poll(4403);
+    CHECK(!strcmp(cable[PORT_RADIO].output,"C1,403,PYRO_DISARM"));
+    poll(4404); CHECK(!cable[PORT_RADIO].output[0]);
+    cable[PORT_RADIO].blocked = true;
+    feed(PORT_USB,"C1,404,HIL_START,200000,700000,10000,1,-1,1,-1"); poll(4500);
+    feed(PORT_USB,"C1,405,HIL_STOP"); poll(4501);
+    cable[PORT_RADIO].blocked = false; poll(4502);
+    CHECK(!strcmp(cable[PORT_RADIO].output,"C1,405,HIL_STOP"));
+    cable[PORT_RADIO].blocked = true;
+    feed(PORT_USB,"C1,406,SERVO,3,1000,1000"); poll(4600);
+    cable[PORT_RADIO].blocked = false; poll(5600);
+    CHECK(!cable[PORT_RADIO].output[0]);
+    /* Expiry uses subtraction across the 32-bit transport clock wrap. */
+    cable[PORT_RADIO].blocked = true;
+    feed(PORT_USB,"C1,407,PYRO_ARM"); poll(UINT32_MAX-500);
+    cable[PORT_RADIO].blocked = false; poll(499);
+    CHECK(!cable[PORT_RADIO].output[0]);
+
+    /* A damaged binary modem prefix must not consume a good ASCII frame. */
+    feed(PORT_USB,"C1,408,PING");
+    poll(510); CHECK(!strcmp(cable[PORT_RADIO].output,"C1,408,PING"));
+    feed(PORT_RADIO,"A1,408,OK");
+    Cable *radio=&cable[PORT_RADIO];
+    memmove(radio->input+2,radio->input,radio->length);
+    radio->input[0]=(char)0xfe; radio->input[1]=(char)0xff; radio->length+=2;
+    poll(511); CHECK(!strcmp(cable[PORT_USB].output,"A1,408,OK"));
+
+    /* Never join a command across a long receive gap or reported byte loss. */
+    for (unsigned fault=0;fault<2;fault++) {
+        feed(PORT_USB,"C1,409,PYRO_ARM");
+        Cable *usb=&cable[PORT_USB]; size_t total=usb->length;
+        usb->length=8; poll(600+fault*1000);
+        usb->length=total;
+        if (fault) receive_drops[PORT_USB]++;
+        poll(fault ? 1601 : 851);
+        CHECK(!cable[PORT_RADIO].output[0]);
+    }
+    feed(PORT_USB,"C1,410,PING"); poll(1602);
+    CHECK(!strcmp(cable[PORT_RADIO].output,"C1,410,PING"));
+    feed(PORT_USB,"C1,411,PYRO_ARM");
+    cable[PORT_USB].aged=true; cable[PORT_USB].received_at=1603;
+    poll(3603);
+    CHECK(!cable[PORT_RADIO].output[0] && !strcmp(cable[PORT_USB].output,"A1,411,EXPIRED"));
+    for (unsigned at_end=0;at_end<2;at_end++) {
+        feed(PORT_USB,"C1,412,PYRO_ARM");
+        cable[PORT_USB].drop_after=at_end ? cable[PORT_USB].length : 8;
+        poll(3610+at_end);
+        CHECK(!cable[PORT_RADIO].output[0]);
+    }
+    feed(PORT_USB,"C1,413,PING"); poll(3620);
+    CHECK(!strcmp(cable[PORT_RADIO].output,"C1,413,PING"));
+}
+static void outage_telemetry(void) {
+    const Phase phases[] = {ON_PAD, BOOST, COAST, DESCENT};
+    tick = 1000;
+    for (unsigned i = 0; i < sizeof phases / sizeof *phases; i++) {
+        phase = phases[i];
+        Record devices = {.kind = DEVICES, .value = {1, 0, 0, 0, 0, 1, 0}};
+        Record status = {.kind = ESTIMATOR_STATUS, .value = {100, 3, 1, 0}};
+        Record pressure = {.kind = PRESSURE, .value = {0, 0, 100000, 1800, 100000, 50, 1}};
+        publish(&devices);
+        publish(&status);
+        publish(&pressure);
+        /* A USB outage must not suppress delivery to the other endpoint. */
+        cable[PORT_USB].blocked = true;
+        for (unsigned pass = 0; pass < 2; pass++) {
+            Port port = pass ? PORT_USB : PORT_RADIO;
+            if (pass) cable[PORT_USB].blocked = false;
+            bool have_devices = false, have_status = false, have_pressure = false;
+            for (unsigned n = 0; n < 8; n++) {
+                poll(tick + 2);
+                const char *row = cable[port].output;
+                if (strstr(row, ",devices,") && strstr(row, "lsm6=1") && strstr(row, "gnss=1")) have_devices = true;
+                if (strstr(row, ",estimator_status,") && strstr(row, "aligned=1 valid=0")) have_status = true;
+                if (strstr(row, ",ms5611,") || strstr(row, ",height,")) have_pressure = true;
+            }
+            CHECK(have_devices && have_status && have_pressure);
+        }
+        tick += 1000;
+    }
+    phase = RECOVERED;
+    Record devices = {.kind = DEVICES}, status = {.kind = ESTIMATOR_STATUS};
+    publish(&devices);
+    publish(&status);
+    poll(tick + 1001);
+    CHECK(!cable[PORT_RADIO].output[0] && !cable[PORT_USB].output[0]);
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "outage")) { outage_telemetry(); return 0; }
     if (argc == 2) camera_link(!strcmp(argv[1], "toggle"));
     else if (ATLAS_GROUND) ground_link();
     else recorder_link();

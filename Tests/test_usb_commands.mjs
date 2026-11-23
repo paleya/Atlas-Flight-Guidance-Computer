@@ -24,10 +24,18 @@ Object.defineProperty(performance, 'now', {value: () => browserMs});
 const realInterval=globalThis.setInterval;
 globalThis.setInterval=fn=>{refresh=fn;return 0};
 let incoming,transmitted,closed=false;
+let holdWrites=false, releaseWrite=null, writeCalls=0, abortedWrites=0;
 const serialPort={
   async open(){
     this.readable=new ReadableStream({start(control){incoming=control}});
-    this.writable=new WritableStream({write(bytes){transmitted=new TextDecoder().decode(bytes)}});
+    this.writable=new WritableStream({
+      write(bytes){
+        writeCalls++;
+        transmitted=new TextDecoder().decode(bytes);
+        if (holdWrites) return new Promise(resolve=>{releaseWrite=resolve});
+      },
+      abort(){abortedWrites++}
+    });
   },
   async close(){closed=true}
 };
@@ -41,6 +49,115 @@ async function receive(payload) {
   incoming.enqueue(new TextEncoder().encode(frame(payload)));
   await new Promise(resolve=>setImmediate(resolve));
   refresh();
+}
+const rawReceiver = readFileSync(new URL('synthetic-bench.csv', import.meta.url), 'ascii')
+    .split(/\r?\n/).find(row => row.includes(',gnss,fix=3 ok=1')).split(',')[5];
+const motionValues = 'pn_mm=0 pe_mm=0 pd_mm=-20000 vn_mm_s=4000 ve_mm_s=0 vd_mm_s=0 ' +
+    'an_mm_s2=0 ae_mm_s2=0 ad_mm_s2=0 valid=1 sample_us32=';
+const observations = [
+  '10,0,,on-pad,gnss,' + rawReceiver,
+  '11,500,,on-pad,estimated_motion,' + motionValues + '7',
+  '12,1000,,on-pad,estimator_status,aligned=1 valid=0',
+  '13,1500,,on-pad,estimated_motion,' + motionValues + '8',
+  '14,3500,,on-pad,estimated_motion,' + motionValues + '8', // new report, frozen capture
+  '15,6500,,on-pad,ms5611,pressure_pa=99800',
+  '16,7000,,on-pad,location,fix=3 ok=1 sv=8 lat_e7=10000000 lon_e7=20000000 msl_mm=24000',
+  '17,7500,,on-pad,flight_status,current=1 gnss_fix_age_ms=500 gnss_fix_ok=0',
+  '18,8000,,on-pad,flight_status,current=1 gnss_fix_age_ms=7000 gnss_fix_ok=1',
+  '19,8500,,on-pad,location,fix=3 ok=1 sv=8 lat_e7=30000000 lon_e7=40000000 msl_mm=25000',
+  '20,9000,,on-pad,estimated_motion,' + motionValues + '9',
+  '21,9500,,on-pad,estimated_motion,valid=1 sample_us32=10',
+  '22,10000,,on-pad,estimated_motion,' + motionValues + '11',
+  '23,10500,,on-pad,location,fix=0 ok=0 sv=3',
+  '24,11000,,on-pad,estimated_motion,valid=0 sample_us32=12',
+  '25,11500,,on-pad,ms5611,pressure_pa=99800 reference_pa=101325 relative_mm=12600 relative_valid=1 filtered_valid=0',
+  '26,13500,,on-pad,health,log_drops=0',
+  '27,14000,,on-pad,height,relative_mm=-380 relative_valid=1',
+  '28,14500,,on-pad,height,relative_mm=99000 relative_valid=0',
+  '29,15000,,on-pad,location,fix=3 ok=1 sv=9 lat_e7=30000000 lon_e7=40000000 msl_mm=26000',
+  '30,15500,,on-pad,flight_status,gnss_fix_ok=0 gnss_fix_age_ms=500',
+  '31,16000,,on-pad,flight_status,gnss_fix_ok=1 gnss_fix_age_ms=0',
+  '32,16500,,on-pad,location,fix=3 ok=1 sv=9 lat_e7=30000000 lon_e7=40000000 msl_mm=0 vn_mm_s=0 ve_mm_s=0 vd_mm_s=0',
+  '33,17000,,on-pad,estimated_motion,' + motionValues + '15',
+  '34,17500,,on-pad,estimator_status,valid=0',
+  '35,18000,,on-pad,estimator_status,valid=1',
+  '36,18500,,on-pad,estimated_motion,' + motionValues + '16',
+];
+function checkObservations(i) {
+  switch (i) {
+    case 0: assert.notEqual(byId('gnss-accuracy').textContent, '—'); break;
+    case 1:
+    case 3:
+    case 10:
+    case 12:
+      assert.equal(byId('alt').textContent, '20.0');
+      assert.equal(byId('onboard-table').hidden, false);
+      break;
+    case 2:
+      assert.equal(byId('onboard-vectors').hidden, false);
+      assert.equal(byId('onboard-table').hidden, true);
+      assert.match(byId('onboard-status').textContent, /invalid/);
+      assert.equal(byId('alt-label').textContent, 'GNSS altitude');
+      break;
+    case 4:
+      assert.match(byId('onboard-status').textContent, /stale.*2\.0 s/);
+      assert.equal(byId('onboard-table').hidden, true);
+      break;
+    case 5:
+      assert.match(byId('fix').textContent, /observation stale.*Last valid fix/);
+      assert.match(byId('gnss-age').textContent, /stale/);
+      assert.equal(byId('gnss-accuracy').textContent, '—');
+      assert.equal(byId('alt').textContent, '—');
+      break;
+    case 6:
+    case 9:
+      assert.doesNotMatch(byId('fix').textContent, /Last valid fix/);
+      assert.equal(byId('alt').textContent, i === 6 ? '24.0' : '25.0');
+      break;
+    case 7:
+    case 8:
+      assert.match(byId('fix').textContent, i === 7 ? /no valid 3D fix.*Last valid fix/ : /fix stale.*Last valid fix/);
+      assert.equal(byId('coords').textContent, '1.00000, 2.00000');
+      assert.equal(byId('alt').textContent, '—');
+      break;
+    case 11: assert.match(byId('onboard-status').textContent, /incomplete/); break;
+    case 17:
+      assert.equal(byId('alt').textContent, '-0.4');
+      assert.equal(byId('alt-label').textContent, 'Barometric height');
+      assert.match(byId('alt-source').textContent, /recorder pressure reference/);
+      assert.equal(byId('speed').textContent, '—');
+      break;
+    case 15: // Raw pressure has not yet qualified as filtered flight evidence.
+    case 16:
+    case 18:
+      assert.equal(byId('alt').textContent, '—');
+      assert.equal(byId('speed').textContent, '—');
+      assert.equal(byId('alt-label').textContent, 'Altitude');
+      assert.equal(byId('alt-source').textContent, 'No fresh altitude source');
+      assert.equal(byId('speed-source').textContent, 'No fresh speed source');
+      break;
+    case 19:
+      assert.equal(byId('alt').textContent, '26.0');
+      assert.equal(byId('alt-label').textContent, 'GNSS altitude');
+      break;
+    case 21:
+      assert.match(byId('fix').textContent, /Waiting for an updated GNSS position.*Last valid fix/);
+      assert.equal(byId('alt').textContent, '—');
+      break;
+    case 22:
+      assert.equal(byId('alt').textContent, '0.0');
+      assert.equal(byId('speed').textContent, '0.0');
+      assert.equal(byId('speed-source').textContent, 'GNSS velocity magnitude');
+      break;
+    case 25:
+      assert.match(byId('onboard-status').textContent, /Waiting for an updated motion sample/);
+      assert.equal(byId('onboard-table').hidden, true);
+      break;
+    case 26:
+      assert.equal(byId('alt').textContent, '20.0');
+      assert.equal(byId('onboard-table').hidden, false);
+      break;
+  }
 }
 await receive("D1,1,5,,calibration,boot,schema=1 role=0");
 const pad = controls.find(b => b.dataset.cmd === "PAD");
@@ -167,10 +284,23 @@ assert.ok(closed && time.disabled);
 assert.equal(byId("coords").textContent, coordinates);
 assert.match(byId("fix").textContent, /Last valid fix/);
 console.log("USB commands, phase gating, recovery, link silence and disconnect passed.");
+await byId('connect').onclick();
+for (const [i, observation] of observations.entries()) {
+  await receive('D1,' + observation);
+  assert.equal(byId('mode').textContent, 'USB connected');
+  checkObservations(i);
+}
+await byId('connect').onclick();
 
 async function openCsv(name, contents) {
   const blob = new Blob([contents]);
   await byId("file").onchange({target: {files: [{name, stream: () => blob.stream()}]}});
+}
+await openCsv('source-dropouts.csv', 'sequence,uptime_ms,utc_ms,phase,record,measurements\n' + observations.join('\n') + '\n');
+for (const i of observations.keys()) {
+  byId('scrub').value = String(i);
+  byId('scrub').oninput();
+  checkObservations(i);
 }
 await openCsv("synthetic-bench.csv", readFileSync(new URL("synthetic-bench.csv", import.meta.url)));
 assert.equal(byId("records").textContent, "53 records");
@@ -194,14 +324,59 @@ await openCsv("interrupted.csv", "sequence,uptime_ms,utc_ms,phase,record,measure
 assert.match(byId("notice").textContent, /no complete measurement records/);
 assert.equal(byId("vectors").hidden, true);
 assert.equal(byId("coords").textContent, "—");
+const csvHeader = "sequence,uptime_ms,utc_ms,phase,record,measurements\n";
+const beforeDamage = "1,0,,calibration,boot,schema=1\n";
+const afterDamage = "3,1000,,calibration,sd,file_rows=2\n";
+const longRow = "2,500,,calibration,sd,file_rows=" + "9".repeat(4096);
+for (const chunks of [
+  [csvHeader + beforeDamage + longRow + "\n" + afterDamage],
+  [csvHeader + beforeDamage + longRow.slice(0, 3500), longRow.slice(3500), "\n" + afterDamage],
+]) {
+  const file = {name: "damaged.csv", stream: () => new ReadableStream({start(controller) {
+    for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk));
+    controller.close();
+  }})};
+  await byId("file").onchange({target: {files: [file]}});
+  assert.equal(byId("records").textContent, "2 records");
+  assert.equal(byId("quality").textContent, "1 rejected record");
+}
+for (const broken of ['2,500,,calibration,gnss\r', '2,500,,calibration,gnss,pvt_hex=ab']) {
+  const oldFix = '1,0,,calibration,gnss,fix=3 ok=1 sv=8 lat_e7=10000000 lon_e7=20000000';
+  const latestFix = '4,2000,,calibration,location,fix=3 ok=1 sv=9 lat_e7=30000000 lon_e7=40000000';
+  await openCsv('interrupted-gnss.csv', csvHeader + [oldFix, broken, afterDamage.trimEnd(), latestFix].join('\n') + '\n');
+  assert.equal(byId("quality").textContent, "1 rejected record");
+  assert.equal(byId("coords").textContent, "3.00000, 4.00000");
+  byId("scrub").value = "1";
+  byId("scrub").oninput();
+  assert.match(byId("fix").textContent, /Last valid fix/);
+  assert.equal(byId("coords").textContent, "1.00000, 2.00000");
+}
 console.log("File selection, GNSS quality, post-flight vector units and incomplete CSV handling passed.");
 await openCsv('receiver-setup.csv', 'sequence,uptime_ms,utc_ms,phase,record,measurements\n' +
     '1,100,,calibration,devices,gnss=2 lsm6=0\n2,100,,calibration,device,device_id=6 result=3\n');
 const receiverRows=byId('readings').children[0].children.map(row=>row.children[1].textContent);
 assert.ok(receiverRows.some(text=>text.includes('gnss awaiting configuration ACK')));
 assert.ok(receiverRows.some(text=>text.includes('NEO-M9N · configuration rejected')));
+await openCsv('receiver-without-fix.csv', csvHeader + '1,0,,on-pad,devices,gnss=0\n' +
+    '2,500,,on-pad,location,fix=0 ok=0 sv=3\n');
+const noFixReadings = byId('readings').children[0].children.map(row => row.children[1].textContent);
+assert.ok(noFixReadings.some(text => text.includes('gnss Receiving NAV-PVT')));
+assert.equal(byId('fix').textContent, 'No valid 3D fix');
 
 const flight = ["1,0,,calibration,boot,schema=1", "2,1000,,on-pad,phase,previous=0 current=1"];
+await openCsv('pressure-quarantine.csv', csvHeader +
+  '1,100,,apogee,apogee_report,peak_relative_mm=80000 velocity_valid=0 peak_complete=0\n' +
+  '2,120,,descent,flight_status,current=4 pressure_trusted=0 tilt_over=1\n');
+const pressureReadings = byId('readings').children[0].children.map(row => row.children[1].textContent);
+assert.ok(pressureReadings.some(text => text.includes('maximum unverified')));
+assert.ok(pressureReadings.some(text => text.includes('pressure excluded from flight decisions')));
+assert.ok(pressureReadings.some(text => text.includes('not apogee by itself')));
+await openCsv('untrusted-pressure-height.csv', csvHeader +
+  '1,100,,coast,ms5611,relative_mm=99000 relative_valid=1 filtered_mm=88000 filtered_valid=0 pressure_trusted=0\n');
+assert.equal(byId('alt').textContent, '—');
+await openCsv('trusted-pressure-height.csv', csvHeader +
+  '1,100,,coast,ms5611,relative_mm=99000 relative_valid=1 filtered_mm=88000 filtered_valid=1 pressure_trusted=1\n');
+assert.equal(byId('alt').textContent, '88.0');
 for (const [i, up] of [1,3,7,12,15,16,14,10,7,3,1].entries())
   flight.push([i+3, 2000+i*600, "", "ascent", "nav_track",
     "fix=3 ok=1 lat_e7=0 lon_e7=0 vd_mm_s=" + (-1000*up)].join(","));
@@ -220,3 +395,25 @@ for (let i = 0; i <= Number(byId("scrub").max); i++) {
 }
 for (const stage of ["Calibration", "On-Pad", "Boost", "Coast", "Apogee", "Descent", "Landed", "Recovered"])
   assert.ok(stages.has(stage), stage);
+
+// A stalled browser/USB writer must not accumulate control commands. Its
+// deadline tears down ownership and controls before the OS write completes.
+await byId('connect').onclick();
+await receive('D1,1,0,,calibration,boot,schema=1');
+holdWrites=true;
+closed=false;
+const beforeWrite=writeCalls;
+const blockedSend=controls.find(b=>b.dataset.cmd==='TIME').onclick();
+await new Promise(resolve=>setImmediate(resolve));
+assert.equal(writeCalls,beforeWrite+1);
+await controls.find(b=>b.dataset.cmd==='PYRO_DISARM').onclick();
+assert.equal(writeCalls,beforeWrite+1);
+assert.match(byId('command-status').textContent,/busy.*not queued/);
+await blockedSend;
+assert.match(byId('notice').textContent,/output stalled.*unconfirmed/);
+assert.equal(controls.find(b=>b.dataset.cmd==='PYRO_DISARM').disabled,true);
+assert.equal(byId('mode').textContent,'Disconnected');
+releaseWrite(); holdWrites=false;
+await new Promise(resolve=>setTimeout(resolve,10));
+assert.ok(closed && abortedWrites);
+console.log('Stalled USB output is bounded, times out and disables commands before teardown.');

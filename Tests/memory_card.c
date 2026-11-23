@@ -6,6 +6,7 @@
 enum { SECTORS = 2048 };
 static unsigned char sectors[SECTORS][512];
 bool test_card_inserted = true, test_card_fail_sync;
+int test_card_writes_before_failure = -1;
 DSTATUS disk_initialize(BYTE drv) {
     return drv || !test_card_inserted ? STA_NOINIT : 0;
 }
@@ -20,9 +21,11 @@ DRESULT disk_read(BYTE drv, BYTE *out, DWORD sector, UINT n) {
     return RES_OK;
 }
 DRESULT disk_write(BYTE drv, const BYTE *data, DWORD sector, UINT n) {
-    if (drv || !test_card_inserted || sector >= SECTORS || n > SECTORS - sector) {
+    if (drv || !test_card_inserted || sector >= SECTORS || n > SECTORS - sector ||
+        test_card_writes_before_failure == 0) {
         return RES_ERROR;
     }
+    if (test_card_writes_before_failure > 0) test_card_writes_before_failure--;
     memcpy(sectors[sector], data, n * 512);
     return RES_OK;
 }
@@ -31,6 +34,10 @@ DRESULT disk_ioctl(BYTE drv, BYTE cmd, void *arg) {
     return !drv && test_card_inserted && cmd == CTRL_SYNC && !test_card_fail_sync ? RES_OK : RES_ERROR;
 }
 void test_card_format(void) {
+    memset(sectors, 0, sizeof sectors);
+    test_card_inserted = true;
+    test_card_fail_sync = false;
+    test_card_writes_before_failure = -1;
     unsigned char *b = sectors[0];
     b[0] = 0xeb;
     b[1] = 0x3c;

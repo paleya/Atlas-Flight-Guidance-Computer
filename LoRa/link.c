@@ -17,6 +17,7 @@
 
 typedef struct {
     char lines[6][LINE_CAPACITY];
+    uint32_t queued_at[6];
     unsigned n, first;
 } Outbox;
 typedef struct {
@@ -26,8 +27,10 @@ typedef struct {
 static Outbox outbox[2];
 static FrameReader input[2];
 static ModemStatusReader modem;
-static Reply remembered[2][8];
-static unsigned next_reply[2], cursor[2];
+/* Frequent HIL keepalives must not evict the replies that prevent a delayed
+ * START, servo request or deployment command from running twice. */
+static Reply remembered[2][2][8];
+static unsigned next_reply[2][2], cursor[2];
 static uint32_t last_sent[2][KIND_COUNT], last_at[2][KIND_COUNT], lost_tx[2];
 static char encoded[LINE_CAPACITY], data[LINE_CAPACITY];
 static unsigned index_for(Port p) {
@@ -44,11 +47,26 @@ bool queue_frame(Port p, const char *payload) {
     if (!frame_encode(payload, dst, LINE_CAPACITY)) {
         return false;
     }
+    q->queued_at[(q->first + q->n) % 6] = (uint32_t)uptime_ms();
     q->n++;
     return true;
 }
+void discard_queued_frames(Port p) {
+    Outbox *q = &outbox[index_for(p)];
+    lost_tx[index_for(p)] += q->n;
+    q->n = 0;
+}
 static void drain(Port p) {
     Outbox *q = &outbox[index_for(p)];
+    /* A recovered radio must not execute a backlog of old operator actions.
+     * The ground-to-radio queue contains commands only. Telemetry and replies
+     * on the other queues retain their normal bounded retry behavior. */
+    while (ATLAS_GROUND && p == PORT_RADIO && q->n &&
+           (uint32_t)((uint32_t)uptime_ms() - q->queued_at[q->first]) >= 1000) {
+        q->first = (q->first + 1) % 6;
+        q->n--;
+        lost_tx[index_for(p)]++;
+    }
     if (!q->n) {
         return;
     }
@@ -110,15 +128,16 @@ static const char *apply(const Command *c, Port p) {
 static void vehicle_command(Port p, const char *payload) {
     static uint32_t recovery_id;
     Command c;
-    if (!command_parse(payload, &c) || strlen(payload) >= sizeof remembered[0][0].request) {
+    if (!command_parse(payload, &c) || strlen(payload) >= sizeof remembered[0][0][0].request) {
         return;
     }
     unsigned i = index_for(p);
+    unsigned group = c.action == CMD_HIL_KEEPALIVE;
     if (current_phase() == RECOVERED &&
         c.action!=CMD_PYRO_DISARM && c.action!=CMD_HIL_STOP &&
         !(p == PORT_RADIO && c.action == CMD_RECOVER && c.id == recovery_id)) return;
-    for (unsigned j = 0; j < 8; j++) {
-        Reply *r = &remembered[i][j];
+    for (unsigned bank = 0; bank < 2; bank++) for (unsigned j = 0; j < 8; j++) {
+        Reply *r = &remembered[i][bank][j];
         if (r->id != c.id) {
             continue;
         }
@@ -131,7 +150,7 @@ static void vehicle_command(Port p, const char *payload) {
         }
         return;
     }
-    Reply *r = &remembered[i][next_reply[i]++ % 8];
+    Reply *r = &remembered[i][group][next_reply[i][group]++ % 8];
     r->id = c.id;
     strcpy(r->request, payload);
     const char *result = apply(&c, p);
@@ -145,6 +164,12 @@ static void vehicle_command(Port p, const char *payload) {
 }
 static bool airborne(Phase phase) {
     return phase == ASCENT || phase == BOOST || phase == COAST || phase == APOGEE || phase == DESCENT;
+}
+static void discard_partial(Port p, unsigned i) {
+    if (input[i].collecting) input[i].errors++;
+    input[i].collecting = false;
+    input[i].used = 0;
+    if (p == PORT_RADIO) modem.used = 0;
 }
 static unsigned interval(Phase phase, Kind k) {
     if (k==HIL_STATUS && phase==CALIBRATION) return 200;
@@ -161,7 +186,9 @@ static unsigned interval(Phase phase, Kind k) {
         if (k == SD_STATUS) return 1;
         return k == LAST_LOCATION ? 2000 : 0;
     }
+    if (k == DEVICES && (phase == ON_PAD || airborne(phase))) return 1000;
     if (airborne(phase)) {
+        if (k == ESTIMATOR_STATUS) return 1000;
         if (k==PYRO_STATUS || (k>=PYRO_CHANNEL_1 && k<=PYRO_CHANNEL_5)) return 500;
         return k == ESTIMATED_MOTION ? 200 : k == PRESSURE ? 500 : 0;
     }
@@ -209,8 +236,8 @@ static void send_sample(Port p, uint32_t now) {
             }
         } else if (k == PRESSURE && airborne(phase)) {
             r.kind = HEIGHT;
-            r.value[0] = r.value[5];
-            r.value[1] = r.value[6];
+            r.value[0] = r.value[7];
+            r.value[1] = r.value[8];
         }
         memcpy(data, "D1,", 3);
         if (!record_csv(&r, data + 3, sizeof data - 3)) {
@@ -229,10 +256,23 @@ static void receive(Port p, uint32_t now) {
     unsigned i = index_for(p);
     uint8_t b;
     static uint32_t last_modem_byte;
+    static uint32_t last_byte[2], drops[2], frame_start[2];
+    uint32_t lost = serial_drops(p);
+    if (lost != drops[i] || (input[i].collecting && now - last_byte[i] > 250)) {
+        discard_partial(p,i);
+        drops[i] = lost;
+    }
     if (p == PORT_RADIO && now - last_modem_byte > 150) {
         modem.used = 0;
     }
-    for (unsigned n = 0; n < 512 && serial_pop(p, &b); n++) {
+    uint32_t received_ms;
+    for (unsigned n = 0; n < 512 && serial_pop_timed(p, &b, &received_ms); n++) {
+        lost=serial_drops(p);
+        if (lost!=drops[i]) {
+            discard_partial(p,i); drops[i]=lost;
+            continue;
+        }
+        last_byte[i] = now;
         if (p == PORT_RADIO) {
             int32_t metrics[7];
             bool ready;
@@ -246,8 +286,23 @@ static void receive(Port p, uint32_t now) {
                 continue;
             }
         }
+        if (b == '@') frame_start[i] = received_ms;
         const char *payload = frame_read(&input[i], b);
         if (!payload) {
+            continue;
+        }
+        lost=serial_drops(p);
+        if (lost!=drops[i]) {
+            discard_partial(p,i); drops[i]=lost;
+            continue;
+        }
+        Command command;
+        if (command_parse(payload, &command) &&
+            (uint32_t)((uint32_t)uptime_ms() - frame_start[i]) >= 1000 &&
+            command.action != CMD_PYRO_DISARM && command.action != CMD_HIL_STOP) {
+            char answer[48];
+            snprintf(answer,sizeof answer,"A1,%" PRIu32 ",EXPIRED",command.id);
+            queue_frame(p,answer);
             continue;
         }
         if (ATLAS_GROUND) {
@@ -278,8 +333,7 @@ void link_poll(uint32_t now) {
         send_sample(PORT_USB, now);
         return;
     }
-    if (now - last_bridge >= 1000 && !outbox[1].n) {
-        last_bridge = now;
+    if (now - last_bridge >= 1000 && !outbox[1].n && serial_writable(PORT_USB)) {
         Record metrics;
         int32_t rssi = -1;
         if (read_latest(RADIO_METRICS, &metrics) && uptime_ms() - metrics.uptime_ms < 5000) {
@@ -290,8 +344,8 @@ void link_poll(uint32_t now) {
                  bridge_rx_frames(), input[0].errors, lost_tx[1], ground_log_drops(),
                  sd_is_open(), rssi);
         size_t bytes = frame_encode(data, encoded, sizeof encoded);
-        if (bytes) {
-            serial_write(PORT_USB, (uint8_t *)encoded, bytes);
+        if (bytes && serial_write(PORT_USB, (uint8_t *)encoded, bytes)) {
+            last_bridge = now;
         }
     }
 }

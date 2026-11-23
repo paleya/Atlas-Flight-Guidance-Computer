@@ -10,7 +10,7 @@ void taskENTER_CRITICAL(void) { critical++; }
 void taskEXIT_CRITICAL(void) { CHECK(critical); critical--; }
 static void put(uint8_t *p,uint32_t value) { for (unsigned i=0;i<4;i++) p[i]=(uint8_t)(value>>(8*i)); }
 static void references(uint32_t us) {
-    Record pressure={.kind=PRESSURE,.value={0,0,101325,1500}};
+    Record pressure={.kind=PRESSURE,.value={[2]=101325,[3]=1500,[6]=1,[9]=1}};
     Record mag={.kind=MAGNETIC,.value={131072,127304,124355}};
     estimator_pressure(&pressure,us); estimator_magnetic(&mag,us);
 }
@@ -27,7 +27,62 @@ static void align_phase(Phase phase) {
     CHECK(fabsf(x.bg[0]-0.0012217305f)<1e-8f && x.bg[1]<0 && x.bg[2]<0);
 }
 static void align(void) { align_phase(ON_PAD); }
+static void pressure_quality_mailbox(void) {
+    Record imu={.kind=IMU,.value={0,1,2,3,0,0,2049}};
+    uint32_t us=2001u*3125u/3u;
+    EskfState baseline, blocked, accepted; EstimatorStatus s;
+    estimator_init(); align(); estimator_step(&imu,us,ON_PAD);
+    CHECK(estimator_snapshot(&baseline,&s));
+    Record pressure={.kind=PRESSURE,.value={[2]=101300,[3]=1500,[6]=1,[9]=0}};
+    estimator_init(); align(); estimator_pressure(&pressure,us); estimator_step(&imu,us,ON_PAD);
+    CHECK(estimator_snapshot(&blocked,&s) && s.rejected[0]==1 && s.accepted[0]==0);
+    CHECK(memcmp(&baseline,&blocked,sizeof baseline)==0);
+    /* A rejected raw sample cannot inherit a prior observer's trust bit. */
+    pressure.value[6]=0; pressure.value[9]=1;
+    estimator_init(); align(); estimator_pressure(&pressure,us); estimator_step(&imu,us,ON_PAD);
+    CHECK(estimator_snapshot(&blocked,&s) && s.rejected[0]==1 && s.accepted[0]==0);
+    CHECK(memcmp(&baseline,&blocked,sizeof baseline)==0);
+    pressure.value[6]=1;
+    pressure.value[9]=1;
+    estimator_init(); align(); estimator_pressure(&pressure,us); estimator_step(&imu,us,ON_PAD);
+    CHECK(estimator_snapshot(&accepted,&s) && s.accepted[0]==1);
+    CHECK(accepted.p[2]<baseline.p[2]-0.01f);
+}
+static void alignment_cadence(void) {
+    Record imu={.kind=IMU,.value={0,1,2,3,0,0,2049}};
+    EstimatorStatus s; EskfState x;
+    estimator_init();
+    for (unsigned i=0;i<2100;i++) { references(1000u); estimator_step(&imu,1000u,ON_PAD); }
+    CHECK(!estimator_snapshot(&x,&s) && !s.aligned);
+    estimator_init();
+    for (unsigned i=1;i<=2100;i++) { references(i*2000u); estimator_step(&imu,i*2000u,ON_PAD); }
+    CHECK(!estimator_snapshot(&x,&s) && !s.aligned);
+    estimator_init();
+    for (unsigned i=1;i<=2100;i++) {
+        uint32_t us=i*1042u;
+        references(us);
+        Record invalid={.kind=PRESSURE,.value={[2]=101325,[3]=1500,[6]=0,[9]=1}};
+        estimator_pressure(&invalid,us); estimator_step(&imu,us,ON_PAD);
+    }
+    CHECK(!estimator_snapshot(&x,&s) && !s.aligned); /* Plausible digits cannot override acquisition failure. */
+    estimator_init(); align();
+    estimator_step(&imu,2000u*3125u/3u,ON_PAD); /* Repeated epoch faults after alignment. */
+    CHECK(!estimator_snapshot(&x,&s));
+    estimator_init(); align();
+    estimator_step(&imu,2000u*3125u/3u+2000u,ON_PAD);
+    CHECK(!estimator_snapshot(&x,&s)); /* Caller omission of gap reporting is contained. */
+    for (unsigned axis=1;axis<=3;axis++) for (unsigned sign=0;sign<2;sign++) {
+        estimator_init(); align();
+        Record clipped=imu; clipped.value[axis]=sign ? INT16_MAX : INT16_MIN;
+        estimator_step(&clipped,2001u*3125u/3u,COAST);
+        CHECK(!estimator_snapshot(&x,&s)); /* Gyro clipping cannot be replaced by high-g acceleration. */
+        EstimatorControlSample control;
+        CHECK(!estimator_control_sample(&control) && control.faulted);
+    }
+}
 int main(void) {
+    alignment_cadence();
+    pressure_quality_mailbox();
     estimator_init(); align();
     /* ADXL is read after the current IMU interrupt; it must still be usable. */
     uint32_t us=2001u*3125u/3u;

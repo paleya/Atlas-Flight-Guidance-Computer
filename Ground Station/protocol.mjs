@@ -1,4 +1,5 @@
 export const header = 'sequence,uptime_ms,utc_ms,phase,record,measurements';
+export const motionFreshMs = 1500;
 
 export function crc(text) {
   let crc = 0xffff;
@@ -14,7 +15,7 @@ export function frame(payload) {
 }
 export function unframe(line) {
   const m = /^@([^@*\r\n]{1,632})\*([0-9A-F]{4})\r?$/i.exec(line);
-  return m && crc(m[1]) === parseInt(m[2], 16) ? m[1] : null;
+  return m && !/[^\x20-\x7e]/.test(m[1]) && crc(m[1]) === parseInt(m[2], 16) ? m[1] : null;
 }
 function eventClock(seq, tick, utc) {
   for (const field of [seq, tick])
@@ -30,7 +31,8 @@ export function estimateHeader(line) {
     return null;
   const required =
       ['lat_deg', 'lon_deg', 'msl_m', 'velocity_magnitude_m_s', 'filtered_msl_m', 'height_sigma_m'];
-  return required.every(key => cols.includes(key)) && cols.length <= 64 ? cols : null;
+  return required.every(key => cols.includes(key)) && cols.length <= 64 &&
+      new Set(cols).size === cols.length ? cols : null;
 }
 
 export function parseEstimate(line, cols) {
@@ -43,6 +45,8 @@ export function parseEstimate(line, cols) {
   for (let i = 4; i < cols.length; i++) {
     if (data[i] === '')
       continue;
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(data[i]))
+      return null;
     const n = Number(data[i]);
     if (!Number.isFinite(n))
       return null;
@@ -108,29 +112,30 @@ export function parseRow(line) {
   const [seq, tick, utc, phase, kind, data] = columns;
   if (!eventClock(seq, tick, utc))
     return null;
-  if (!/^[a-z-]+$/.test(phase) || !/^[a-z][a-z0-9_]*$/.test(kind))
+  if (!/^[a-z-]+$/.test(phase) || !/^[a-z][a-z0-9_]*$/.test(kind) || kind === 'estimate')
     return null;
   const v = Object.create(null);
   for (const pair of data.split(' ')) {
     const field = /^([a-z][a-z0-9_]*)=(-?\d+|[0-9a-f]+)$/i.exec(pair);
-    if (!field)
+    if (!field || Object.hasOwn(v, field[1]))
       return null;
     if (field[1] === 'pvt_hex') {
-      if (field[2].length !== 184 || !/^[0-9a-f]+$/i.test(field[2]))
+      if (kind !== 'gnss' || field[2].length !== 184 || !/^[0-9a-f]+$/i.test(field[2]))
         return null;
       v.pvt_hex = field[2];
     } else {
       if (!/^-?\d+$/.test(field[2]))
         return null;
-      v[field[1]] = Number(field[2]);
+      const word = Number(field[2]);
+      if (word < -0x80000000 || word > 0xffffffff)
+        return null;
+      // Historical CSVs printed these unsigned words through signed int32.
+      const unsigned = field[1] === 'sample_us32' || kind === 'estimator_status' ||
+          kind === 'estimator_timing' || (kind === 'roll_control' && field[1] === 'pwm_timeouts');
+      v[field[1]] = unsigned ? word >>> 0 : word;
     }
   }
   const record = {seq: Number(seq), ms: Number(tick), utc: utc ? Number(utc) : null, phase, kind, v};
-  if (v.sample_us32 !== undefined) {
-    if (!Number.isInteger(v.sample_us32) || v.sample_us32 < -0x80000000 || v.sample_us32 > 0xffffffff)
-      return null;
-    v.sample_us32 >>>= 0; // Older firmware emitted the same counter as signed int32.
-  }
   if (kind === 'gnss' && v.pvt_hex) {
     record.receiver = decodeReceiver(v.pvt_hex);
     const summary = record.receiver.summary;
@@ -162,18 +167,62 @@ function laterSequence(candidate, previous) {
   return distance > 0 && distance < 0x80000000;
 }
 
+function duplicateOrOlder(seq, ms, previous) {
+  return previous && (previous.seq === seq || previous.ms > ms ||
+      (previous.ms === ms && !laterSequence(seq, previous.seq)));
+}
+
+export function atOrAfter(record, earlier) {
+  if (!record) return false;
+  if (!earlier || record.ms !== earlier.ms) return !earlier || record.ms > earlier.ms;
+  return record.seq === earlier.seq || laterSequence(record.seq, earlier.seq);
+}
+
+// Gaps from the recorder's own status can precede the next full GNSS row.
+export function recorderFixIssue(status, observation, time) {
+  if (!atOrAfter(status, observation) || time < status.ms) return '';
+  const {gnss_fix_ok: ok, gnss_fix_age_ms: fixAge} = status.v;
+  if (ok === 0) return 'Recorder reports no valid 3D fix';
+  if (ok === -1) return 'Waiting for a receiver observation';
+  if (ok === 1 && fixAge >= 0 && fixAge + time - status.ms >= 6000)
+    return 'Recorder fix stale';
+  return '';
+}
+
+const chartSeries = {
+  ms5611: ['relative'], estimated_motion: ['estimated'],
+  gnss: ['track', 'msl', 'speed'], estimate: ['track', 'msl', 'speed', 'filtered']
+};
+
+// Scaled telemetry fields use INT32_MIN for a value that cannot be represented.
+export const scaledScalar = (v, scale) => Number.isFinite(v) && v !== -2147483648 ? v / scale : null;
+
+export function chartValue(row, series) {
+  if (series === 'estimated')
+    return row.v.valid === 1 ? scaledScalar(row.v.pd_mm, -1000) : null;
+  if (series === 'relative')
+    return row.v.relative_valid === 1 ? scaledScalar(row.v.relative_mm, 1000) : null;
+  if (series === 'filtered') return row.v.filtered_msl_m;
+  return position(row)?.[series === 'track' ? 'lat' : series];
+}
+
 export class Session {
   constructor() {
-    this.latest = {};
+    this.latest = Object.create(null);
     this.samples = [];
     this.interval = 500;
     this.next = 0;
     this.last = null;
     this.lastFix = null;
+    this.lastGnssLoss = null;
+    this.lastMotionLoss = null;
     this.lastGnssPacket = null;
+    this.lastMotionPacket = null;
     this.lastReceiverTow = null;
     this.lastReceiverDay = null;
+    this.lastReceiverMs = null;
     this.gnssSegment = 0;
+    this.chartSegments = {relative: 0, estimated: 0, track: 0, msl: 0, speed: 0, filtered: 0};
     this.summaryMismatches = 0;
     this.pendingBoot = null;
     this.startupTimes = new Map();
@@ -181,13 +230,34 @@ export class Session {
     this.bad = 0;
     this.generation = 0;
   }
+  rejectRow(line) {
+    this.bad++;
+    if (!line) return;
+    const [seq, ms, utc, , kind] = line.trimEnd().split(',', 5);
+    const motion = kind === 'estimated_motion';
+    if (!motion && kind !== 'gnss' && kind !== 'location' && kind !== 'nav_track') return;
+    if (eventClock(seq, ms, utc)) {
+      const slot = motion ? 'lastMotionPacket' : 'lastGnssPacket';
+      if (duplicateOrOlder(Number(seq), Number(ms), this[slot])) return;
+      this[slot] = {seq: Number(seq), ms: Number(ms)};
+    }
+    if (motion) {
+      if (this.latest.estimated_motion) this.chartSegments.estimated++;
+      delete this.latest.estimated_motion;
+      return;
+    }
+    if (position(this.latest.gnss)) this.gnssSegment++;
+    delete this.latest.gnss;
+  }
   add(r) {
     let slot = r.kind;
     if (r.kind === 'nav_track' || r.kind === 'location')
       slot = 'gnss';
     if (r.kind === 'height')
       slot = 'ms5611';
-    const existing = slot === 'gnss' ? this.lastGnssPacket : this.latest[slot];
+    const priorPacket = () => slot === 'gnss' ? this.lastGnssPacket :
+        slot === 'estimated_motion' ? this.lastMotionPacket : this.latest[slot];
+    const existing = priorPacket();
     const behind = this.last && r.ms < this.last.ms;
     const boot = r.kind === 'boot' && r.seq === 1 && r.phase === 'calibration';
     if (boot && this.last) {
@@ -208,10 +278,14 @@ export class Session {
       }
     }
     // A round-robin link can interleave sources out of acquisition order.
-    const previousSlot = slot === 'gnss' ? this.lastGnssPacket : this.latest[slot];
-    if (previousSlot && (previousSlot.seq === r.seq || previousSlot.ms > r.ms || (previousSlot.ms === r.ms &&
-        !laterSequence(r.seq, previousSlot.seq))))
+    const previousSlot = priorPacket();
+    if (duplicateOrOlder(r.seq, r.ms, previousSlot))
       return;
+    // Preserve room for extensions while bounding corrupt/unknown record kinds.
+    if (!Object.hasOwn(this.latest, slot) && Object.keys(this.latest).length >= 128) {
+      this.bad++;
+      return;
+    }
     if (r.kind==='lsm6') {
       const previous=this.latest.lsm6;
       const publishedMs = previous ? r.ms - previous.ms : 0;
@@ -230,6 +304,23 @@ export class Session {
       this.latest.angular={...r,kind:'angular',coarseTiming:!captured,v:values};
     }
     let observation = r;
+    if (slot === 'flight_status' && recorderFixIssue(r, null, r.ms)) this.lastGnssLoss = r;
+    if (slot === 'estimator_status' && r.v.valid === 0) this.lastMotionLoss = r;
+    if (slot === 'flight_status' && this.latest.gnss && position(this.latest.gnss) &&
+        recorderFixIssue(r, this.latest.gnss, r.ms) &&
+        !recorderFixIssue(previousSlot, this.latest.gnss, previousSlot?.ms))
+      this.gnssSegment++;
+    if (slot === 'estimator_status' && r.v.valid === 0 && this.latest.estimated_motion?.v.valid === 1 &&
+        atOrAfter(r, this.latest.estimated_motion) &&
+        !(previousSlot?.v.valid === 0 && atOrAfter(previousSlot, this.latest.estimated_motion)))
+      this.chartSegments.estimated++;
+    if (slot === 'estimated_motion') {
+      this.lastMotionPacket = r;
+      const prior = this.latest.estimated_motion;
+      if (r.v.valid === 1 && prior && Number.isInteger(r.v.sample_us32) &&
+          r.v.sample_us32 === prior.v.sample_us32 && r.ms - prior.ms < 0x100000000 / 1000)
+        observation = prior; // Re-publishing a captured sample cannot renew its age or validity.
+    }
     if (slot === 'estimate') {
       if (Number.isSafeInteger(r.v.gnss_segment) && r.v.gnss_segment >= 0) this.gnssSegment = r.v.gnss_segment;
       if (r.v.gnss_summary_mismatch === 1) this.summaryMismatches++;
@@ -240,18 +331,36 @@ export class Session {
       if (r.receiver && position(r)) {
         // Equal time-of-week can also recur on a different GPS week.
         const day = r.receiver.epochDay;
-        const newWeek = day !== null && this.lastReceiverDay !== null && day - this.lastReceiverDay >= 7;
-        if (this.lastReceiverTow === r.receiver.towMs && !newWeek) {
+        const delta = (r.receiver.towMs + 604800000 - this.lastReceiverTow) % 604800000;
+        const dayDelta = day !== null && this.lastReceiverDay !== null ? day - this.lastReceiverDay : null;
+        const elapsed = this.lastReceiverMs === null ? 0 : r.ms - this.lastReceiverMs;
+        const newWeek = dayDelta !== null && dayDelta >= 7 && elapsed >= 604800000 &&
+            Math.abs(dayDelta * 86400000 - elapsed) < 86400000;
+        const forward = this.lastReceiverTow === null ||
+            (delta > 0 && delta < 302400000 && (dayDelta === null || dayDelta >= 0));
+        if (!forward && !newWeek) {
           observation = this.latest.gnss;
           if (this.lastReceiverDay === null) this.lastReceiverDay = day;
         } else {
           this.lastReceiverTow = r.receiver.towMs;
           this.lastReceiverDay = day;
+          this.lastReceiverMs = r.ms;
         }
       }
       if (position(this.latest.gnss) && !position(observation)) this.gnssSegment++;
     }
-    this.latest[slot] = observation;
+    const previousObservation = this.latest[slot];
+    if (previousObservation && observation !== previousObservation && Object.hasOwn(chartSeries, slot)) {
+      // Record gaps while the individual measurements still exist. Display
+      // snapshots can be minutes apart in a long recording.
+      const missingInterval = observation.ms - previousObservation.ms > (slot === 'estimated_motion' ? motionFreshMs : 4000);
+      for (const series of chartSeries[slot]) {
+        if (missingInterval || (!Number.isFinite(chartValue(observation, series)) &&
+            Number.isFinite(chartValue(previousObservation, series))))
+          this.chartSegments[series]++;
+      }
+    }
+    if (observation) this.latest[slot] = observation;
     if ((slot === 'gnss' || slot === 'estimate') && position(observation) &&
         (!this.lastFix || observation.ms >= this.lastFix.ms))
       this.lastFix = observation;
@@ -278,6 +387,10 @@ export class Session {
       if (this.samples.length >= 4096) {
         this.samples = this.samples.filter((point, i) => !(i % 2) ||
             point.last.kind === 'phase' || point.last.kind === 'apogee_report');
+        // A malformed stream can label every row as a phase event. Event
+        // preservation must not defeat the history's hard memory bound.
+        if (this.samples.length > 3072)
+          this.samples = this.samples.filter((_, i) => !(i % 2));
         this.interval *= 2;
       }
     }
@@ -287,6 +400,8 @@ export class Session {
       this.samples.push(this.snapshot());
   }
   snapshot() {
-    return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix, gnssSegment: this.gnssSegment};
+    return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix, gnssSegment: this.gnssSegment,
+      lastGnssLoss: this.lastGnssLoss, lastMotionLoss: this.lastMotionLoss,
+      chartSegments: {...this.chartSegments}};
   }
 }

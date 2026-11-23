@@ -13,8 +13,21 @@ static bool calibrated;
 static RailWindow window;
 static uint32_t generation;
 static Continuity continuity_window;
+static void adc_failed(int status) {
+    /* A failed scan breaks qualification immediately, even if the preceding
+       good sample has not reached its ordinary age limit yet. */
+    calibrated = false;
+    window = (RailWindow){0};
+    continuity_window = (Continuity){0};
+    taskENTER_CRITICAL();
+    pyro_sense(HAL_GetTick(), &continuity_window);
+    taskEXIT_CRITICAL();
+    Record continuity = {.kind = CONTINUITY};
+    publish(&continuity);
+    set_device_status(DEV_ADC, status);
+}
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *a) {
-    if (a == &hadc1) {
+    if (a == &hadc1 && completion == 0) {
         completion = 1;
     }
 }
@@ -32,6 +45,7 @@ static int32_t internal(uint32_t channel) {
     c.SingleDiff = ADC_SINGLE_ENDED;
     c.OffsetNumber = ADC_OFFSET_NONE;
     if (HAL_ADC_ConfigChannel(&hadc3, &c) != HAL_OK || HAL_ADC_Start(&hadc3) != HAL_OK) {
+        HAL_ADC_Stop(&hadc3);
         return -1;
     }
     int32_t result =
@@ -55,7 +69,7 @@ void acquire_adc(void) {
             HAL_ADCEx_Calibration_Start(&hadc3, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) == HAL_OK &&
             HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED) == HAL_OK;
         if (!calibrated) {
-            set_device_status(DEV_ADC, 1);
+            adc_failed(1);
             return;
         }
     }
@@ -63,7 +77,7 @@ void acquire_adc(void) {
     uint32_t gate_epoch=pyro_hw_epoch(); bool quiet=!pyro_hw_busy();
     if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)raw_dma, 10) != HAL_OK) {
         HAL_ADC_Stop_DMA(&hadc1);
-        set_device_status(DEV_ADC, 2);
+        adc_failed(2);
         return;
     }
     uint32_t start = HAL_GetTick();
@@ -71,7 +85,7 @@ void acquire_adc(void) {
         osDelay(1);
     }
     if (HAL_ADC_Stop_DMA(&hadc1) != HAL_OK || completion != 1) {
-        set_device_status(DEV_ADC, 2);
+        adc_failed(2);
         return;
     }
     Record raw = {.kind = ADC_RAW};
@@ -81,6 +95,7 @@ void acquire_adc(void) {
     raw.value[10] = internal(ADC_CHANNEL_VREFINT);
     raw.value[11] = internal(ADC_CHANNEL_TEMPSENSOR);
     publish(&raw);
+    if (raw.value[10] <= 0 || raw.value[11] < 0) calibrated = false;
     int32_t ref =
         raw.value[10] > 0 ? (3300L * *VREFINT_CAL_ADDR + raw.value[10] / 2) / raw.value[10] : -1;
     Record rail = {.kind = RAILS};

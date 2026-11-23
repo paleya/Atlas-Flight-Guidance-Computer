@@ -70,8 +70,9 @@ def inspect(elf, binary, hexfile, role):
     require(PRODUCTS[role] in blob, f"Image does not identify as {role}")
     require(all(v not in blob for k, v in PRODUCTS.items() if k != role), "Conflicting image roles")
     image, covered, ram_end = bytearray(len(blob)), set(), RAM
+    executable_reset = False
     for i in range(phcount):
-        ptype, offset, vaddr, paddr, filesz, memsz, _, _ = struct.unpack_from("<IIIIIIII", raw, phoff + 32*i)
+        ptype, offset, vaddr, paddr, filesz, memsz, permissions, _ = struct.unpack_from("<IIIIIIII", raw, phoff + 32*i)
         if ptype != 1:
             continue
         require(filesz <= memsz and offset + filesz <= len(raw), "Truncated ELF load segment")
@@ -87,7 +88,10 @@ def inspect(elf, binary, hexfile, role):
             require(not any(j in covered for j in range(start, start + filesz)), "Overlapping ELF load segments")
             covered.update(range(start, start + filesz))
             image[start:start + filesz] = raw[offset:offset + filesz]
+            if permissions & 1 and vaddr == paddr and vaddr <= (reset & ~1) < vaddr + filesz:
+                executable_reset = True
     require(all(i in covered for i in range(8)), "ELF lacks flash vector table")
+    require(executable_reset, "Reset vector is not in an executable flash load segment")
     require(bytes(image) == blob, "ELF and binary contents differ")
     require(read_hex(hexfile) == blob, "HEX and binary contents differ")
     return {"flash_base": f"0x{FLASH:08X}", "flash_bytes": len(blob),
@@ -118,14 +122,17 @@ def package(role, build_dir, output_dir):
 
 def verify(path, role):
     m = json.loads(path.read_text(encoding="utf-8"))
+    require(isinstance(m, dict), "Manifest must be a JSON object")
     require(m.get("schema") == 1 and m.get("role") == role and m.get("target") == "STM32H743ZIT6",
             "Manifest schema, target or role mismatch")
     inputs = []
+    require(isinstance(m.get("files"), dict), "Manifest files must be an object")
     for ext in ("elf", "bin", "hex"):
-        f = m["files"][ext]
-        require(f["name"] == f"{STEMS[role]}.{ext}", "Unexpected package filename")
+        f = m["files"].get(ext)
+        require(isinstance(f, dict), f"Manifest {ext} entry must be an object")
+        require(f.get("name") == f"{STEMS[role]}.{ext}", "Unexpected package filename")
         p = path.parent / f["name"]
-        require(digest(p) == f["sha256"], f"SHA-256 mismatch: {p.name}")
+        require(digest(p) == f.get("sha256"), f"SHA-256 mismatch: {p.name}")
         inputs.append(p)
     info = inspect(*inputs, role)
     require(all(m.get(k) == v for k, v in info.items()), "Manifest memory layout differs from image")

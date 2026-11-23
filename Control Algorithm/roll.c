@@ -120,8 +120,13 @@ void roll_step(RollController *c, const RollInput *u) {
     float fraction=cfg->burn_s>0.0f ? clamp(c->elapsed_launch_s/cfg->burn_s,0.0f,1.0f) : 0.0f;
     o->inertia=cfg->inertia_wet-(cfg->inertia_wet-cfg->inertia_dry)*fraction;
     float speed=valid ? hypotf(hypotf(u->state.v[0],u->state.v[1]),u->state.v[2]) : 0.0f;
+    /* Conditioning is diagnostic/numerical convenience, never permission to
+     * evaluate the model at a different physical operating point. */
+    o->altitude_input_m=valid ? clamp(-u->state.p[2],0.0f,2200.0f) : 0.0f;
+    o->speed_input_m_s=valid ? clamp(speed,20.0f,320.0f) : 0.0f;
     if (!isfinite(speed) || o->phase!=ROLL_COAST ||
-        speed<20.0f || u->state.v[2]>=-5.0f) o->inhibit|=ROLL_INHIBIT_ENVELOPE;
+        speed<20.0f || speed>320.0f || u->state.p[2]>0.0f || u->state.p[2]<-2200.0f ||
+        u->state.v[2]>=-5.0f) o->inhibit|=ROLL_INHIBIT_ENVELOPE;
     if (o->inhibit) { roll_neutral(c,o->inhibit); return; }
     if (!roll_error(normalized,c->reference,&o->error_rad)) {
         roll_neutral(c,ROLL_INHIBIT_ATTITUDE); return;
@@ -130,8 +135,6 @@ void roll_step(RollController *c, const RollInput *u) {
     o->rate_rad_s=u->gyro_x_rad_s-u->state.bg[0];
     float wn=cfg->natural_frequency;
     o->acceleration_rad_s2=wn*wn*o->error_rad-2.0f*cfg->damping_ratio*wn*o->rate_rad_s+cfg->ki*c->integral;
-    o->altitude_input_m=clamp(-u->state.p[2],0.0f,2200.0f);
-    o->speed_input_m_s=clamp(speed,20.0f,320.0f);
     o->moment_nm=o->inertia*o->acceleration_rad_s2;
     if (cfg->damping) o->moment_nm-=cfg->damping(cfg->model,o->altitude_input_m,o->speed_input_m_s,o->rate_rad_s);
     if (!isfinite(o->moment_nm)) { roll_neutral(c,ROLL_INHIBIT_MODEL); return; }

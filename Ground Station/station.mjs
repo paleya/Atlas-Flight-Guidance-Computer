@@ -1,13 +1,14 @@
 import {drawCharts} from './plots.mjs';
 import {bodySensorReadings} from './body-axes.mjs';
-import {onboardMotion, pyroModes, pyroStages, continuityNames} from './onboard.mjs';
+import {motionSampleStatus, onboardMotion, pyroModes, pyroStages, continuityNames} from './onboard.mjs';
 import {AscentReview, reviewedPhase} from './ascent-review.mjs';
-import {estimateHeader, frame, header, parseEstimate, parseRow, position, Session, unframe} from './protocol.mjs';
+import {atOrAfter, chartValue, estimateHeader, frame, header, parseEstimate, parseRow, position, recorderFixIssue, scaledScalar, Session, unframe} from './protocol.mjs';
 
 const $ = id => document.getElementById(id);
 let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
 let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
 let recovered = false, lastDraw = '', bridge = null;
+let writing = null;
 let hilOwned = 0, hilStartedAt = 0, hilSeen = false, hilLastPing = 0, hilReportAt = null;
 const titles = {
   estimated_motion: 'ESKF position, velocity and acceleration · NED',
@@ -59,8 +60,8 @@ const age = t =>
     t < 1000 ? Math.max(0, Math.round(t)) + ' ms' : (Math.max(t, 0) / 1000).toFixed(1) + ' s';
 const uptime = t => new Date(t).toISOString().slice(11, 19) +
     (t >= 86400000 ? ' +' + Math.floor(t / 86400000) + 'd' : '');
-const deviceState = (gnss, value) => gnss && [1, 2, 3].includes(value) ?
-    ['', 'NAV-PVT missing or stale', 'awaiting configuration ACK', 'configuration rejected'][value] :
+const deviceState = (gnss, value) => gnss && [0, 1, 2, 3].includes(value) ?
+    ['Receiving NAV-PVT', 'NAV-PVT missing or stale', 'awaiting configuration ACK', 'configuration rejected'][value] :
     value === 0 ? 'ready' : value === -999 ? 'starting' : 'error ' + value;
 function notice(s) {
   $('notice').textContent = s;
@@ -74,6 +75,29 @@ function stopAck() {
     clearTimeout(ack.retry);
   }
   ack = null;
+}
+async function writeLive(value) {
+  const output = writer;
+  if (!output || disconnecting) throw Error('USB is disconnected.');
+  if (writing) throw Error('USB output is busy; command was not queued.');
+  const token = {};
+  writing = token;
+  let timeout;
+  try {
+    await Promise.race([output.write(value), new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        reject(Error('USB write timed out. Reconnect before sending another command.'));
+        if (writer === output) {
+          hilOwned = 0;
+          notice('USB output stalled; disconnecting. Command delivery is unconfirmed.');
+          void closePort();
+        }
+      }, 1000);
+    })]);
+  } finally {
+    clearTimeout(timeout);
+    if (writing === token) writing = null;
+  }
 }
 function resetSession() {
   hilOwned = 0; hilSeen = false; hilReportAt = null;
@@ -116,13 +140,16 @@ function reading(row, time) {
     return (status[row.v.status] || 'Unknown status') + ' · ' + controls;
   }
   if (row.kind === 'apogee_report') {
-    const peak = (row.v.peak_relative_mm / 1000).toFixed(1) + ' m above pressure reference';
+    const peak = (row.v.peak_relative_mm / 1000).toFixed(1) + ' m above pressure reference' +
+      (row.v.peak_complete === 0 ? ' (partial pressure record; maximum unverified)' : '');
     if (row.v.velocity_valid !== 1) return peak + ' · velocity unavailable at confirmation';
     const ned = ['vn_mm_s', 've_mm_s', 'vd_mm_s'].map(k => (row.v[k] / 1000).toFixed(1));
     return peak + ' · N/E/D ' + ned.join(' / ') + ' m/s · fix ' + age(row.v.fix_age_ms) +
         ' old at confirmation';
   }
-  if (row.kind === 'flight_status') return row.phase;
+  if (row.kind === 'flight_status') return row.phase +
+    (row.v.pressure_trusted === 0 ? ' · pressure excluded from flight decisions' : '') +
+    (row.v.tilt_over === 1 ? ' · nose tilt-over observed (not apogee by itself)' : '');
   if (row.kind === 'sd') {
     const s = row.v;
     if (!s.file_bytes)
@@ -194,13 +221,13 @@ function renderVectors(estimate) {
   }
   $('vector-readings').replaceChildren(body);
 }
-function renderReceiver(record, time) {
+function renderReceiver(record, time, fix, reason) {
   const rx = record?.receiver;
   $('receiver').hidden = !rx;
   if (!rx)
     return;
-  $('gnss-age').textContent = '· observation age ' + age(time - record.ms);
-  const valid = Boolean(position(record));
+  $('gnss-age').textContent = [reason, 'Observation age ' + age(time - record.ms)].filter(Boolean).join(' · ');
+  const valid = Boolean(fix);
   $('gnss-accuracy').textContent = valid ?
       rx.horizontalAccuracyM.toFixed(2) + ' m / ' + rx.verticalAccuracyM.toFixed(2) + ' m' : '—';
   $('gnss-ellipsoid').textContent = valid ? rx.ellipsoidM.toFixed(2) + ' m' : '—';
@@ -236,8 +263,13 @@ function renderBodyReadings(latest) {
   }
   $('body-readings').replaceChildren(fragment);
 }
-function renderOnboard(motion) {
-  $('onboard-vectors').hidden = !motion;
+function renderOnboard(motion, sampleStatus, sampleAge, visible) {
+  $('onboard-vectors').hidden = !visible;
+  $('onboard-table').hidden = $('onboard-angular').hidden = !motion;
+  const messages = {missing: 'Waiting for a motion sample', waiting: 'Waiting for an updated motion sample', invalid: 'Estimator reports invalid',
+    incomplete: 'Motion sample incomplete', stale: 'Motion sample stale'};
+  $('onboard-status').textContent = motion ? 'North-East-Down · launch pad origin' :
+      [messages[sampleStatus], sampleAge].filter(Boolean).join(' · ');
   if (!motion) return;
   const fmt = v => Number.isFinite(v) ? String(Number(v.toFixed(4))) : '—';
   const rows = motion.vectors.map(v => [v.label, ...v.cartesian, ...v.polar]);
@@ -250,6 +282,16 @@ function renderOnboard(motion) {
   $('onboard-readings').replaceChildren(fragment);
   $('onboard-angular').textContent = 'MARC body X / Y / Z · angular rate ' + motion.angularRate.map(fmt).join(' / ') +
     ' rad/s · angular acceleration ' + motion.angularAcceleration.map(fmt).join(' / ') + ' rad/s²';
+}
+
+function gnssIssue(record, snapshot, time) {
+  const recorderIssue = recorderFixIssue(snapshot.latest.flight_status, record, time);
+  if (recorderIssue) return recorderIssue;
+  if (atOrAfter(snapshot.lastGnssLoss, record)) return 'Waiting for an updated GNSS position';
+  if (!record) return 'GNSS observation unavailable';
+  if (time - record.ms >= 6000) return 'GNSS observation stale';
+  if (!position(record)) return 'No valid 3D fix';
+  return '';
 }
 function renderPyro(latest, now) {
   const s = latest?.pyro_status;
@@ -298,10 +340,10 @@ function renderHil(latest, time, now, live, phase) {
       '° · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated ? ' · travel / moment limited' : '') +
       (roll.v.inhibit ? ' · ' + inhibitions.filter((_,bit) => roll.v.inhibit & (1 << bit)).join(', ') : '') +
       (pulses ? ' · ' + pulses : '') : pulses;
-  if (own && writer && !disconnecting && now - hilLastPing >= 500) {
+  if (own && writer && !writing && !disconnecting && now - hilLastPing >= 500) {
     hilLastPing = now;
     const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
-    writer.write(new TextEncoder().encode(frame(`C1,${id},HIL_PING,${hilOwned}`))).catch(() => { hilOwned = 0; });
+    writeLive(new TextEncoder().encode(frame(`C1,${id},HIL_PING,${hilOwned}`))).catch(() => { hilOwned = 0; });
   }
   for (const id of ['hil-limit', 'hil-dir3', 'hil-dir4', 'hil-dir5', 'hil-dir6']) $(id).disabled = busy;
   return {busy, own, fresh};
@@ -312,31 +354,49 @@ function render(force = false) {
   const linkQuiet = live && lastRx !== null && now - lastRx > 6000;
   const t = (snap?.last.ms || 0) + elapsed, gnss = snap?.latest.estimate || snap?.latest.gnss;
   const phase = recovered ? 'recovered' : reviewedPhase(snap?.last, session.ascentReview);
-  const fresh = (live || mode === 'replay') && phase !== 'recovered' && gnss && t - gnss.ms < 6000;
-  const fix = fresh ? position(gnss) : null;
+  const observing = (live || mode === 'replay') && phase !== 'recovered' && !!snap;
+  const reason = observing ? gnssIssue(gnss, snap, t) : '';
+  const fix = observing && !reason ? position(gnss) : null;
   const displayedPosition = fix || position(snap?.lastFix);
-  const motion = (live || mode === 'replay') && phase !== 'recovered' ? onboardMotion(snap?.latest, t) : null;
+  const sampleStatus = motionSampleStatus(snap?.latest, t, snap?.lastMotionLoss);
+  const motion = observing ? onboardMotion(snap.latest, t, sampleStatus) : null;
+  const pressure = snap?.latest.ms5611;
+  const pressureQualified = pressure && pressure.v.pressure_trusted !== 0 &&
+      pressure.v.filtered_valid !== 0 && snap?.latest.flight_status?.v.pressure_trusted !== 0;
+  const pressureHeight = observing && pressureQualified && t >= pressure.ms && t - pressure.ms <= 1500 ?
+      (pressure.v.filtered_valid === 1 ? scaledScalar(pressure.v.filtered_mm, 1000) :
+        chartValue(pressure, 'relative')) : null;
+  const usePressure = !motion && !Number.isFinite(fix?.msl) && Number.isFinite(pressureHeight);
+  const altitude = motion?.altitude ?? fix?.msl ?? pressureHeight;
+  const speed = motion?.speed ?? fix?.speed;
   $('phase').textContent = phase === 'on-pad' ? 'On-Pad' :
       phase ? phase[0].toUpperCase() + phase.slice(1) : '-';
-  $('alt').textContent = motion ? motion.altitude.toFixed(1) : Number.isFinite(fix?.msl) ? fix.msl.toFixed(1) : '—';
-  $('speed').textContent = motion ? motion.speed.toFixed(1) : Number.isFinite(fix?.speed) ? fix.speed.toFixed(1) : '—';
-  $('alt-label').textContent = motion ? 'Estimated altitude' : 'GNSS altitude';
-  $('alt-source').textContent = motion ? 'ESKF · above launch pad' : 'Mean sea level';
-  $('speed-source').textContent = motion ? 'ESKF velocity magnitude' : 'GNSS velocity magnitude';
+  $('alt').textContent = Number.isFinite(altitude) ? altitude.toFixed(1) : '—';
+  $('speed').textContent = Number.isFinite(speed) ? speed.toFixed(1) : '—';
+  $('alt-label').textContent = motion ? 'Estimated altitude' : usePressure ? 'Barometric height' :
+      Number.isFinite(altitude) ? 'GNSS altitude' : 'Altitude';
+  $('alt-source').textContent = motion ? 'ESKF · above launch pad' :
+      usePressure ? 'Relative to recorder pressure reference' :
+      Number.isFinite(altitude) ? 'Mean sea level' : 'No fresh altitude source';
+  $('speed-source').textContent = motion ? 'ESKF velocity magnitude' :
+      Number.isFinite(speed) ? 'GNSS velocity magnitude' : 'No fresh speed source';
   $('coords').textContent = displayedPosition ?
       displayedPosition.lat.toFixed(5) + ', ' + displayedPosition.lon.toFixed(5) : '—';
   if (fix)
-    $('fix').textContent = gnss.kind === 'estimate' ? 'Recorded 3D fix' : gnss.v.sv + ' satellites · 3D fix';
+    $('fix').textContent = gnss.kind === 'estimate' ? 'Recorded 3D fix' :
+        Number.isInteger(gnss.v.sv) ? gnss.v.sv + ' satellites · 3D fix' : '3D fix';
   else if (snap?.lastFix) {
     const last = snap.lastFix;
     const stamp = last.utc ? new Date(last.utc).toISOString() : 'uptime ' + uptime(last.ms);
-    $('fix').textContent = 'Last valid fix · ' + stamp + ' · ' + age(t - last.ms) + ' ago';
+    $('fix').textContent = (reason ? reason + ' · ' : '') + 'Last valid fix · ' + stamp + ' · ' + age(t - last.ms) + ' ago';
   } else
-    $('fix').textContent = gnss ? 'No valid 3D fix' : 'Waiting for a fix';
-  renderReceiver(gnss, t);
+    $('fix').textContent = reason || 'Waiting for a fix';
+  renderReceiver(gnss, t, fix, observing ? reason : 'Historical observation');
   renderVectors(snap?.latest.estimate);
   renderBodyReadings(snap?.latest);
-  renderOnboard(motion);
+  const sample = snap?.latest.estimated_motion;
+  renderOnboard(motion, sampleStatus, sample ? 'Sample age ' + age(t - sample.ms) : '',
+      observing && !snap.latest.estimate && (sample || snap.latest.estimator_status || phase !== 'landed'));
   renderPyro(snap?.latest, t);
   const hil = renderHil(snap?.latest, t, now, live, phase);
   $('clock').textContent = snap ? 'Uptime ' + uptime(snap.last.ms) : 'Uptime unavailable';
@@ -453,7 +513,7 @@ function handleLine(line) {
         } else if (hilSeen) hilOwned = 0;
       }
     } else
-      session.bad++;
+      session.rejectRow(payload.slice(3));
   }
   if (payload.startsWith('A1,')) {
     const parts = payload.split(',');
@@ -474,6 +534,14 @@ async function closePort() {
   disconnecting = true;
   hilOwned = 0;
   const closing = port;
+  const output = writer;
+  writer = null;
+  mode = 'idle';
+  stopAck();
+  render();
+  // Abort the output stream to discard buffered commands before releasing it.
+  // Start this before read cancellation so no queued keepalive survives teardown.
+  const aborted = output ? output.abort().catch(() => {}) : null;
   try {
     if (reader)
       await reader.cancel();
@@ -482,9 +550,9 @@ async function closePort() {
   // The read loop releases its lock on cancellation before the port can close.
   if (readLoop)
     await readLoop;
-  if (writer) {
-    writer.releaseLock();
-    writer = null;
+  if (output) {
+    await aborted;
+    output.releaseLock();
   }
   if (closing)
     try {
@@ -589,10 +657,12 @@ $('file').onchange = async e => {
   render(true);
   try {
     const input = file.stream().pipeThrough(new TextDecoderStream()).getReader();
-    let partial = '', first = true, estimateColumns = null;
+    let partial = '', skippingOversizedRow = false, first = true, estimateColumns = null;
     function row(line) {
       if (first) {
         first = false;
+        if (line.length > 3072)
+          throw Error('CSV header is too long.');
         if (line.trim() !== header) {
           estimateColumns = estimateHeader(line);
           if (!estimateColumns)
@@ -607,7 +677,7 @@ $('file').onchange = async e => {
         if (generation !== loaded.generation) review = new AscentReview();
         review.add(r);
       } else if (line.trim())
-        loaded.bad++;
+        loaded.rejectRow(estimateColumns ? null : line);
     }
     try {
       while (true) {
@@ -618,11 +688,22 @@ $('file').onchange = async e => {
         }
         if (done)
           break;
-        const lines = (partial + value).split('\n');
+        const lines = value.split('\n');
+        if (skippingOversizedRow) {
+          if (lines.length === 1) continue;
+          lines.shift(); // Resume at the first complete row after the damaged one.
+          skippingOversizedRow = false;
+        } else {
+          lines[0] = partial + lines[0];
+        }
         partial = lines.pop();
-        if (partial.length > 3072)
-          throw Error('CSV contains an oversized record.');
         for (const line of lines) row(line);
+        if (partial.length > 3072) {
+          if (first) throw Error('CSV header is too long.');
+          loaded.rejectRow(estimateColumns ? null : partial);
+          skippingOversizedRow = true;
+          partial = '';
+        }
       }
       if (partial.trim())
         loaded.bad++;
@@ -710,18 +791,22 @@ async function send(btn) {
   };
   if (command === 'PAD' || command === 'RECOVER') {
     ack.retry = setTimeout(() => {
-      if (ack?.id === id && writer) writer.write(value).catch(() => {});
+      if (ack?.id === id && writer && !writing) writeLive(value).catch(() => {});
     }, 1500);
   }
   message(command + ' · awaiting acknowledgement');
-  render();
   try {
-    await writer.write(value);
-  } catch (err) {
-    if (command === 'HIL_START') hilOwned = 0;
-    message(err.message);
-    stopAck();
+    // Reserve the writer before rendering can schedule a HIL keepalive.
+    const submitted = writeLive(value);
     render();
+    await submitted;
+  } catch (err) {
+    if (ack?.id === id) {
+      if (command === 'HIL_START') hilOwned = 0;
+      message(err.message);
+      stopAck();
+      render();
+    }
   }
 }
 for (const btn of document.querySelectorAll('[data-cmd]')) btn.onclick = () => send(btn);

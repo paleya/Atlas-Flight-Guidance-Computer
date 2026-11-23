@@ -22,12 +22,10 @@ uint32_t ground_log_drops(void) {
     return ground_drops;
 }
 bool ground_log_row(const char *csv) {
-    size_t n = strlen(csv);
-    if (n >= LINE_CAPACITY - 2) {
-        return false;
-    }
+    size_t n = csv ? strcspn(csv, "\r\n") : 0;
+    bool single_line = n > 0 && n < sizeof remote[0] && csv[n] == '\0';
     taskENTER_CRITICAL();
-    bool ok = nremote < 16;
+    bool ok = single_line && nremote < 16;
     if (ok) {
         memcpy(remote[writer], csv, n + 1);
         writer = (writer + 1) % 16;

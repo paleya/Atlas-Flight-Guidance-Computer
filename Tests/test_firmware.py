@@ -81,6 +81,26 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "filename"):
             fw.verify(dest, "flight")
 
+    def test_manifest_structure_rejected(self):
+        fixture(self.root)
+        dest = fw.package("flight", self.root, self.root / "flight")
+        good = json.loads(dest.read_text())
+        malformed = [None, [], 7, {**good, "files": None}, {**good, "files": []},
+                     {**good, "files": {"elf": None}}, {**good, "files": {"elf": []}}]
+        for value in malformed:
+            with self.subTest(value=value):
+                dest.write_text(json.dumps(value))
+                with self.assertRaises(ValueError):
+                    fw.verify(dest, "flight")
+
+    def test_reset_must_point_to_executable_code(self):
+        paths = fixture(self.root)
+        elf = bytearray(paths[0].read_bytes())
+        struct.pack_into("<I", elf, 52 + 24, 4)  # Read-only data, not executable code.
+        paths[0].write_bytes(elf)
+        with self.assertRaisesRegex(ValueError, "executable"):
+            fw.inspect(*paths, "flight")
+
 
 if __name__ == "__main__":
     unittest.main()
