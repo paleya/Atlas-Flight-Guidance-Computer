@@ -6,6 +6,7 @@ import {atOrAfter, chartValue, estimateHeader, frame, header, parseEstimate, par
 
 const $ = id => document.getElementById(id);
 let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
+let replayBoots = [];
 let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
 let closingPort = null;
 let recovered = false, lastDraw = '', bridge = null;
@@ -103,11 +104,22 @@ async function writeLive(value) {
 function resetSession() {
   hilOwned = 0; hilSeen = false; hilReportAt = null;
   session = new Session();
+  replayBoots = [];
+  $('replay-boot').replaceChildren();
+  $('replay-boot-control').hidden = true;
   bridge = null;
   recovered = false;
   lastDraw = '';
   lastRx = lastAdvance = null;
   stopAck();
+}
+function selectReplayBoot(index) {
+  const selected = replayBoots[index];
+  if (!selected) return;
+  session = selected;
+  $('replay-boot').value = String(index);
+  $('scrub').max = String(session.samples.length - 1);
+  $('scrub').value = $('scrub').max;
 }
 function view() {
   if (mode === 'replay')
@@ -363,7 +375,7 @@ function render(force = false) {
   const motion = observing ? onboardMotion(snap.latest, t, sampleStatus) : null;
   const pressure = snap?.latest.ms5611;
   const pressureQualified = pressure && pressure.v.pressure_trusted !== 0 &&
-      pressure.v.filtered_valid !== 0 && snap?.latest.flight_status?.v.pressure_trusted !== 0;
+      pressure.v.filtered_valid !== 0 && !atOrAfter(snap.lastPressureLoss, pressure);
   const pressureHeight = observing && pressureQualified && t >= pressure.ms && t - pressure.ms <= 1500 ?
       (pressure.v.filtered_valid === 1 ? scaledScalar(pressure.v.filtered_mm, 1000) :
         chartValue(pressure, 'relative')) : null;
@@ -560,6 +572,7 @@ async function tearDownPort() {
   // The read loop releases its lock on cancellation before the port can close.
   if (readLoop)
     await readLoop;
+  readLoop = null;
   if (output) {
     await aborted;
     output.releaseLock();
@@ -579,44 +592,57 @@ async function tearDownPort() {
 }
 let readLoop = null;
 async function listen(active) {
-  const input = active.readable.getReader();
-  reader = input;
-  let partial = '', discard = false;
-  try {
-    while (true) {
-      const {done, value} = await input.read();
-      if (done)
-        break;
-      for (const byte of value) {
-        if (byte === 64) {
-          partial = '@';
-          discard = false;
-          continue;
-        }
-        if (byte === 10) {
-          if (!discard)
-            handleLine(partial);
-          partial = '';
-          discard = false;
-          continue;
-        }
-        if (!discard && partial.length < 640)
-          partial += String.fromCharCode(byte);
-        else if (!discard) {
-          discard = true;
-          session.bad++;
+  while (!disconnecting) {
+    const stream = active.readable;
+    if (!stream) {
+      notice('USB input is unavailable. Reconnect the device.');
+      return;
+    }
+    let input, failure;
+    let partial = '', discard = false;
+    try {
+      input = stream.getReader();
+      reader = input;
+      while (true) {
+        const {done, value} = await input.read();
+        if (done)
+          return;
+        for (const byte of value) {
+          if (byte === 64) {
+            partial = '@';
+            discard = false;
+            continue;
+          }
+          if (byte === 10) {
+            if (!discard)
+              handleLine(partial);
+            partial = '';
+            discard = false;
+            continue;
+          }
+          if (!discard && partial.length < 640)
+            partial += String.fromCharCode(byte);
+          else if (!discard) {
+            discard = true;
+            session.bad++;
+          }
         }
       }
+    } catch (e) {
+      failure = e;
+    } finally {
+      input?.releaseLock();
+      reader = null;
     }
-  } catch (e) {
-    if (!disconnecting)
-      notice('USB connection ended. ' + e.message);
-  } finally {
-    input.releaseLock();
-    reader = null;
+    if (disconnecting) return;
+    const replacement = active.readable;
+    if (!replacement || replacement === stream) {
+      notice('USB connection ended. ' + failure.message);
+      return;
+    }
+    if (partial && !discard) session.bad++;
+    notice('USB read interrupted; resuming. ' + failure.message);
   }
-  if (!disconnecting)
-    setTimeout(() => closePort(), 0);
 }
 $('connect').onclick = async () => {
   if (port) {
@@ -639,7 +665,11 @@ $('connect').onclick = async () => {
     notice('');
     $('source').textContent = 'Live USB · Atlas recorder or paired ground bridge';
     message('Waiting for recorder telemetry.');
-    readLoop = listen(port);
+    const activeRead = listen(port);
+    readLoop = activeRead;
+    void activeRead.then(() => {
+      if (readLoop === activeRead && !disconnecting) void closePort();
+    });
     render(true);
   } catch (e) {
     if (e.name !== 'NotFoundError')
@@ -663,13 +693,27 @@ $('file').onchange = async e => {
   resetSession();
   mode = 'loading';
   const loaded = new Session();
+  const boots = [];
   let review = new AscentReview();
+  function finishBoot(boot) {
+    boot.close();
+    boot.ascentReview = review.finish();
+    boots.push(boot);
+  }
+  function restart(previous) {
+    finishBoot(previous);
+    review = new AscentReview();
+  }
   $('source').textContent = file.name;
   notice('');
   render(true);
   try {
     const input = file.stream().pipeThrough(new TextDecoderStream()).getReader();
     let partial = '', skippingOversizedRow = false, first = true, estimateColumns = null;
+    function reject(line) {
+      loaded.rejectRow(estimateColumns ? null : line);
+      if (!estimateColumns) review.reject(line);
+    }
     function row(line) {
       if (first) {
         first = false;
@@ -684,12 +728,10 @@ $('file').onchange = async e => {
       }
       const r = estimateColumns ? parseEstimate(line, estimateColumns) : parseRow(line);
       if (r) {
-        const generation = loaded.generation;
-        loaded.add(r);
-        if (generation !== loaded.generation) review = new AscentReview();
+        loaded.add(r, restart);
         review.add(r);
       } else if (line.trim())
-        loaded.rejectRow(estimateColumns ? null : line);
+        reject(line);
     }
     try {
       while (true) {
@@ -712,7 +754,7 @@ $('file').onchange = async e => {
         for (const line of lines) row(line);
         if (partial.length > 3072) {
           if (first) throw Error('CSV header is too long.');
-          loaded.rejectRow(estimateColumns ? null : partial);
+          reject(partial);
           skippingOversizedRow = true;
           partial = '';
         }
@@ -724,16 +766,21 @@ $('file').onchange = async e => {
     }
     if (!loaded.records)
       throw Error('This CSV contains no complete measurement records.');
-    loaded.close();
-    loaded.ascentReview = review.finish();
+    finishBoot(loaded);
     if (estimateColumns)
       $('series').value = 'filtered';
     else if ($('series').value === 'filtered')
       $('series').value = 'relative';
-    session = loaded;
+    replayBoots = boots;
+    for (let index = 0; index < boots.length; index++) {
+      const option = document.createElement('option');
+      option.value = String(index);
+      option.textContent = 'Boot ' + (index + 1);
+      $('replay-boot').append(option);
+    }
+    $('replay-boot-control').hidden = boots.length < 2;
+    selectReplayBoot(boots.length - 1);
     mode = 'replay';
-    $('scrub').max = String(loaded.samples.length - 1);
-    $('scrub').value = $('scrub').max;
     message('Commands are available during a live connection.');
   } catch (err) {
     if (token !== loadToken)
@@ -783,7 +830,7 @@ async function send(btn) {
     const field = $(id);
     if (!field.reportValidity() || !Number.isSafeInteger(field.valueAsNumber))
       return;
-    parts.push(field.value);
+    parts.push(field.valueAsNumber);
   }
   const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
   if (command === 'HIL_START') { hilOwned = id; hilStartedAt = performance.now(); hilSeen = false; hilLastPing = 0; }
@@ -830,6 +877,11 @@ for (const name of ['flight','questions']) $('tab-' + name).onclick = () => {
   render(true);
 };
 $('scrub').oninput = () => render(true);
+$('replay-boot').onchange = () => {
+  if (mode !== 'replay') return;
+  selectReplayBoot(Number($('replay-boot').value));
+  render(true);
+};
 $('series').onchange = () => render(true);
 window.addEventListener('resize', () => render(true));
 setInterval(() => render(), 500);

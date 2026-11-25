@@ -16,6 +16,7 @@ E2 = 6.6943799901413165e-3
 DAY_MS = 86400000
 WEEK_MS = 604800000
 MAX_RECORD_CHARS = 4096  # Firmware rows are <=640 bytes; leave room for older extensions.
+MAX_DISPLAY_UTC_MS = 8640000000000000  # Dashboard clock limit.
 REPLAY_ACCEL_PSD = 4.0  # White-acceleration spectral density in m²/s³
 GROUPS = ("position", "velocity", "acceleration")
 INPUT_COLUMNS = ["sequence", "uptime_ms", "utc_ms", "phase", "record", "measurements"]
@@ -66,6 +67,15 @@ def measurement_int(measurements, key, minimum, maximum):
 def pressure_height(pressure, reference):
     return 44330 * (1 - (pressure / reference)**0.19029496)
 
+def export_event_fields(row):
+    result = {key: row[key] for key in EVENT_COLUMNS}
+    utc = result["utc_ms"]
+    if utc and (not re.fullmatch(r"[0-9]+", utc) or int(utc) > MAX_DISPLAY_UTC_MS):
+        result["utc_ms"] = ""
+    if not re.fullmatch(r"[a-z-]+", result["phase"]):
+        result["phase"] = "unknown"
+    return result
+
 def pressure_history(rows):
     first = None
     for row in rows:
@@ -80,7 +90,7 @@ def pressure_history(rows):
             continue
         if first is None:
             first = pressure
-        result = {key: row[key] for key in EVENT_COLUMNS}
+        result = export_event_fields(row)
         result.update(pressure_pa=pressure, first_pressure_pa=first,
                       height_change_from_first_m=pressure_height(pressure, first))
         temperature = measurement_int(measurements, "temp_centi_c", -4000, 8500)
@@ -167,22 +177,21 @@ class VerticalFilter:
         self.hv -= ph*pv/innovation
         self.vv -= pv*pv/innovation
 
-def coherent_long_epoch_gap(advance, day_delta, elapsed):
-    if day_delta is None or day_delta < 3:
-        return False
+def long_receiver_interval(advance, elapsed):
     # Find the GPS week nearest recorder uptime. Allow 0.1% clock drift plus
-    # the normal 3.5 s publication gap, and check the receiver calendar too.
+    # the normal 3.5 s publication gap.
     weeks = (elapsed - advance + WEEK_MS // 2) // WEEK_MS
     receiver_elapsed = advance + weeks * WEEK_MS
-    return (receiver_elapsed >= WEEK_MS // 2
-            and abs(elapsed - receiver_elapsed) <= 3500 + elapsed // 1000
-            and abs(day_delta * DAY_MS - receiver_elapsed) < DAY_MS)
+    if receiver_elapsed >= WEEK_MS // 2 and abs(elapsed - receiver_elapsed) <= 3500 + elapsed // 1000:
+        return receiver_elapsed
+    return None
 
 def reconstruct(rows, pad=None, diagnostics=None):
     origin = axes = prior = vertical = baro_reference = None
     last_pressure = last_baro_used = None
     last_fix_ms = None
     last_tow = last_epoch_day = None
+    last_dated_epoch = None
     gnss_segment = 0
     for row in rows:
         try:
@@ -218,13 +227,19 @@ def reconstruct(rows, pad=None, diagnostics=None):
         day_delta = day - last_epoch_day if day is not None and last_epoch_day is not None else None
         elapsed = ms - last_fix_ms if last_fix_ms is not None else 0
         advance = (pvt["tow"] - last_tow) % WEEK_MS if last_tow is not None else 0
-        long_gap = coherent_long_epoch_gap(advance, day_delta, elapsed)
+        long_gap = calendar_backward = False
+        if day is not None and last_dated_epoch is not None:
+            dated_day, dated_tow, dated_ms = last_dated_epoch
+            calendar_delta = day - dated_day
+            calendar_backward = calendar_delta < 0
+            if calendar_delta >= 3 and long_receiver_interval(advance, elapsed) is not None:
+                dated_interval = long_receiver_interval((pvt["tow"] - dated_tow) % WEEK_MS, ms - dated_ms)
+                long_gap = dated_interval is not None and abs(calendar_delta * DAY_MS - dated_interval) < DAY_MS
         if pvt["tow"] == last_tow and not long_gap:
-            if last_epoch_day is None:
-                last_epoch_day = day
+            if last_dated_epoch is None and day is not None and elapsed <= 3500:
+                last_dated_epoch = day, last_tow, last_fix_ms
             continue
-        if last_tow is not None and not long_gap and (advance >= WEEK_MS // 2 or
-                                                     (day_delta is not None and day_delta < 0)):
+        if last_tow is not None and not long_gap and (advance >= WEEK_MS // 2 or calendar_backward):
             # A replayed/backward receiver epoch cannot seed a new filter or
             # become a fresh trajectory point. Break derivatives across it.
             if prior is not None:
@@ -234,6 +249,8 @@ def reconstruct(rows, pad=None, diagnostics=None):
                 diagnostics["rejected_epochs"] += 1
             continue
         last_tow, last_epoch_day = pvt["tow"], day
+        if day is not None:
+            last_dated_epoch = day, last_tow, ms
         pos = ecef(pvt["lat"], pvt["lon"], pvt["ellipsoid"])
         local = basis(pvt["lat"], pvt["lon"])
         if origin is None:
@@ -246,7 +263,7 @@ def reconstruct(rows, pad=None, diagnostics=None):
                  and day_delta in (None, 0, 1))
         if prior is not None and not ok_dt:
             gnss_segment += 1
-        result = {key: row[key] for key in EVENT_COLUMNS}
+        result = export_event_fields(row)
         result.update(lat_deg=pvt["lat"], lon_deg=pvt["lon"], ellipsoid_m=pvt["ellipsoid"],
                       msl_m=pvt["msl"], h_accuracy_m=pvt["hacc"], v_accuracy_m=pvt["vacc"],
                       speed_accuracy_m_s=pvt["speed_acc"], gnss_tow_ms=pvt["tow"],
@@ -315,6 +332,8 @@ def read_segments(paths):
                     continue
                 row = dict(zip(INPUT_COLUMNS, values))
                 try:
+                    if not all(re.fullmatch(r"-?[0-9]+", part) for part in values[:2]):
+                        raise ValueError("Nondecimal sequence or uptime")
                     seq, ms = int(values[0]), int(values[1])
                 except ValueError:
                     if values[4] == "gnss":
@@ -341,6 +360,7 @@ def read_segments(paths):
                 if damaged:
                     # Preserve a recognizable GNSS interruption for derivative and filter resets.
                     row["measurements"] = ""
+                row.update(sequence=str(seq), uptime_ms=str(ms))
                 yield row
 
 def main():

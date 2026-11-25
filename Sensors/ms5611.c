@@ -3,7 +3,7 @@
 #include "onboard.h"
 
 #define MS_ADDRESS (0x77u << 1)
-enum { CONVERSION_MS = 10, CONVERSION_LATE_MS = 100 };
+enum { CONVERSION_MS = 10, CONVERSION_MAX_AGE_MS = CONVERSION_MS + 100 };
 static uint16_t prom[8];
 static uint32_t d2, conversion_started, deadline;
 static bool reading_pressure;
@@ -48,7 +48,7 @@ bool ms_poll(void) {
     uint32_t now = HAL_GetTick();
     /* A completed ADC conversion does not become new again after this task was
      * blocked. Discard the whole pair and start with a fresh temperature sample. */
-    if (now - conversion_started > CONVERSION_MS + CONVERSION_LATE_MS) {
+    if (now - conversion_started > CONVERSION_MAX_AGE_MS) {
         return start_conversion(false);
     }
     if ((int32_t)(now - deadline) < 0) {
@@ -57,6 +57,9 @@ bool ms_poll(void) {
     uint8_t bytes[3];
     if (!read_data(0, bytes, 3)) {
         return false;
+    }
+    if (HAL_GetTick() - conversion_started > CONVERSION_MAX_AGE_MS) {
+        return start_conversion(false);
     }
     uint32_t raw = ((uint32_t)bytes[0] << 16) | (bytes[1] << 8) | bytes[2];
     if (reading_pressure) {

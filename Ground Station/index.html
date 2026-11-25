@@ -7,12 +7,15 @@
 <main>
 <nav class="tabs" aria-label="Station views"><button id="tab-flight" aria-pressed="true">Flight</button><button id="tab-questions" aria-pressed="false">Questions</button></nav>
 <div id="page-flight">
-<section class="session-title"><div><h1>Flight telemetry</h1><p id="source">Connect an Atlas over USB or open a recorder CSV.</p></div>
+<section class="session-title"><div><h1>Flight telemetry</h1><p id="source">Connect an Atlas over USB or open an Atlas CSV.</p></div>
 <div class="actions"><label class="button" for="file">Open CSV</label><input type="file" id="file" accept=".csv,text/csv">
 <button class="primary" id="connect">Connect USB</button></div></section>
 <div id="notice" role="status" aria-live="polite"></div>
 <div id="hil-banner" class="hil-banner" role="status" hidden></div>
-<section class="timeline" id="timeline" hidden><label for="scrub">Replay position</label><input type="range" id="scrub" min="0" value="0"><output id="replay-time">—</output></section>
+<section class="timeline" id="timeline" hidden>
+<label id="replay-boot-control" hidden>Recorder boot <select id="replay-boot"></select></label>
+<label for="scrub">Replay position</label><input type="range" id="scrub" min="0" value="0"><output id="replay-time">—</output>
+</section>
 <section class="metrics" aria-label="Flight summary">
 <article><h2>Flight phase</h2><strong id="phase">—</strong><small id="clock">Uptime unavailable</small></article>
 <article><h2 id="alt-label">Altitude</h2><strong><span id="alt">—</span><em>m</em></strong><small id="alt-source">No fresh altitude source</small></article>

@@ -5,6 +5,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    $Role = $Role.ToLowerInvariant()
     if ($Role -eq 'flight') { $Role = 'recorder' }
     $pythonVersion=& $Python -c 'import sys; print(sys.version_info.major*100+sys.version_info.minor)'
     if ($LASTEXITCODE -or [int]$pythonVersion -lt 310) { throw 'Python 3.10+ is required. Supply -Python with its executable path.' }

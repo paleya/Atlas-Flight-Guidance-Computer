@@ -14,11 +14,14 @@ SPI_HandleTypeDef hspi2, hspi3;
 static TestTimer timer;
 TIM_HandleTypeDef htim2 = {.Instance=&timer};
 static unsigned conversion, last_read, sequence, normal_high_g, normal_mag;
+static unsigned mmc_triggers, mmc_data_reads;
+static uint32_t tick_offset, mmc_read_delay;
 static bool bypass, measuring, temperature, primary_offline, primary_silent;
+static bool mmc_ready;
 static Journal journal;
 static Record latest;
 
-uint32_t HAL_GetTick(void) { return timer.CNT / 1000; }
+uint32_t HAL_GetTick(void) { return tick_offset + timer.CNT / 1000; }
 void osDelay(uint32_t ms) { timer.CNT += 1000*ms; }
 Phase current_phase(void) { return CALIBRATION; }
 void estimator_high_g(const Record *r, uint32_t us) { (void)r; (void)us; normal_high_g++; }
@@ -35,7 +38,12 @@ bool spi_configure(SpiChip chip, uint8_t reg, uint8_t value, uint8_t mask) {
 }
 bool spi_write(SpiChip chip, uint8_t reg, uint8_t value) {
     CHECK(chip.cs == CS_MMC5983_Pin);
-    if (reg == 0x09) temperature = (value & 2) != 0;
+    if (reg == 0x09) {
+        CHECK(value == 0x21 || value == 0x22);
+        temperature = value == 0x22;
+        mmc_triggers++;
+        mmc_ready = false;
+    }
     return true;
 }
 bool spi_read(SpiChip chip, uint8_t reg, uint8_t *data, unsigned length) {
@@ -53,9 +61,19 @@ bool spi_read(SpiChip chip, uint8_t reg, uint8_t *data, unsigned length) {
         }
     } else if (chip.cs == CS_MMC5983_Pin) {
         if (reg == 0xaf) data[0] = 0x30;
-        else if (reg == 0x88) data[0] = temperature ? 2 : 1;
-        else if (reg == 0x80) { CHECK(length == 7); data[0] = data[2] = data[4] = 0x80; }
-        else { CHECK(reg == 0x87 && length == 1); data[0] = 100; }
+        else if (reg == 0x88) data[0] = mmc_ready ? (temperature ? 2 : 1) : 0;
+        else {
+            CHECK(mmc_ready);
+            mmc_data_reads++;
+            osDelay(mmc_read_delay);
+            if (temperature) {
+                CHECK(reg == 0x87 && length == 1);
+                data[0] = 100;
+            } else {
+                CHECK(reg == 0x80 && length == 7);
+                data[0] = data[2] = data[4] = 0x80;
+            }
+        }
     } else {
         CHECK(chip.cs == CS_LSM6DSV16B_Pin);
         if (primary_offline) return false;
@@ -145,6 +163,53 @@ static void check_outage_file(void) {
     }
     CHECK(!strtok(NULL, "\r\n"));
 }
+
+static void check_magnetic_deadline(void) {
+    tick_offset = UINT32_MAX - 30 - HAL_GetTick();
+    CHECK(mmc_start() && !temperature);
+    unsigned rows = sequence, triggers = mmc_triggers, reads = mmc_data_reads;
+    osDelay(100);
+    mmc_ready = true;
+    CHECK(mmc_poll(SENSOR_NORMAL_READ));
+    CHECK(sequence == rows && normal_mag == 0 && mmc_data_reads == reads);
+    CHECK(mmc_triggers == triggers + 1 && !temperature && !mmc_ready);
+    CHECK(mmc_poll(SENSOR_NORMAL_READ) && sequence == rows);
+
+    osDelay(99);
+    mmc_ready = true;
+    mmc_read_delay = 1; /* Cross the age limit during the SPI data transfer. */
+    CHECK(mmc_poll(SENSOR_NORMAL_READ));
+    CHECK(sequence == rows && normal_mag == 0 && mmc_data_reads == reads + 1);
+    CHECK(mmc_triggers == triggers + 2 && !temperature && !mmc_ready);
+    mmc_read_delay = 0;
+    triggers = mmc_triggers;
+
+    for (unsigned i = 0; i < 50; i++) {
+        osDelay(5);
+        mmc_ready = true;
+        CHECK(mmc_poll(SENSOR_NORMAL_READ) && latest.kind == MAGNETIC);
+    }
+    CHECK(normal_mag == 50 && sequence == rows + 50);
+    CHECK(mmc_triggers == triggers + 50 && temperature);
+    rows = sequence; triggers = mmc_triggers; reads = mmc_data_reads;
+
+    osDelay(100);
+    mmc_ready = true;
+    CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY));
+    CHECK(sequence == rows && mmc_data_reads == reads);
+    CHECK(mmc_triggers == triggers + 1 && temperature && !mmc_ready);
+    CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY) && sequence == rows);
+    osDelay(5);
+    mmc_ready = true;
+    CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY));
+    CHECK(sequence == rows + 1 && latest.kind == MAG_TEMP && latest.value[1] == 1);
+    CHECK(normal_mag == 50 && !temperature);
+
+    osDelay(99);
+    CHECK(mmc_poll(SENSOR_NORMAL_READ));
+    osDelay(1);
+    CHECK(!mmc_poll(SENSOR_NORMAL_READ));
+}
 int main(void) {
     test_card_format();
     CHECK(journal_open(&journal, false) == JOURNAL_READY && adxl_start());
@@ -168,9 +233,13 @@ int main(void) {
     CHECK(latest.value[3] == 961 && latest.value[4] == 641 && latest.value[5] == 1 && normal_high_g == 960);
     CHECK(mmc_start());
     for (unsigned i = 0; i < 50; i++) {
+        osDelay(5);
+        mmc_ready = true;
         CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY));
         CHECK(latest.kind == MAGNETIC && latest.value[0] == 131072 && latest.value[3] == 1);
     }
+    osDelay(5);
+    mmc_ready = true;
     CHECK(mmc_poll(SENSOR_ARCHIVE_ONLY));
     CHECK(latest.kind == MAG_TEMP && latest.value[0] == 100 && latest.value[1] == 1 && normal_mag == 0);
     CHECK(journal_sync(&journal) == JOURNAL_FLUSHED && journal.synced_rows == 53 && journal_close(&journal));
@@ -186,6 +255,8 @@ int main(void) {
     conversion++; CHECK(adxl_poll(SENSOR_NORMAL_READ));
     timer.CNT+=99000; CHECK(adxl_poll(SENSOR_NORMAL_READ));
     timer.CNT+=1000; CHECK(!adxl_poll(SENSOR_NORMAL_READ));
+    check_magnetic_deadline();
     puts("FatFs readback: 960 distinct high-g rows, 640 flagged reads in one simulated second; archive-only sensors and unsigned timer boundaries passed.");
+    puts("Expired magnetic and temperature reads require a fresh conversion.");
     return 0;
 }

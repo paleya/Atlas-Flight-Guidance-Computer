@@ -5,17 +5,37 @@
 #include "usbd_desc.h"
 #include "usbd_cdc.h"
 #include "usbd_cdc_if.h"
+#include "serial.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "USB line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 USBD_DescriptorsTypeDef FS_Desc;
 USBD_ClassTypeDef USBD_CDC;
-USBD_CDC_ItfTypeDef USBD_Interface_fops_FS;
 static bool powered, lose_power, prepared, registered, attached, irq_enabled;
 static unsigned inits, starts, deinits;
 
+void serial_usb_reset(void) {}
+void serial_usb_rx(const uint8_t *data, size_t len) { (void)data; (void)len; }
+uint8_t USBD_CDC_SetTxBuffer(USBD_HandleTypeDef *handle, uint8_t *buffer, uint32_t length) {
+    CHECK(handle == &hUsbDeviceFS && buffer);
+    (void)length;
+    return USBD_OK;
+}
+uint8_t USBD_CDC_SetRxBuffer(USBD_HandleTypeDef *handle, uint8_t *buffer) {
+    CHECK(handle == &hUsbDeviceFS && buffer);
+    return USBD_OK;
+}
+uint8_t USBD_CDC_ReceivePacket(USBD_HandleTypeDef *handle) {
+    CHECK(handle == &hUsbDeviceFS);
+    return USBD_OK;
+}
+uint8_t USBD_CDC_TransmitPacket(USBD_HandleTypeDef *handle) {
+    CHECK(handle == &hUsbDeviceFS);
+    return USBD_OK;
+}
 GPIO_PinState HAL_GPIO_ReadPin(const GPIO_TypeDef *port, uint16_t pin) {
     CHECK(port == GPIOA && pin == GPIO_PIN_9);
     return powered ? GPIO_PIN_SET : GPIO_PIN_RESET;
@@ -55,6 +75,24 @@ USBD_StatusTypeDef USBD_DeInit(USBD_HandleTypeDef *handle) {
     return USBD_OK;
 }
 void Error_Handler(void) { abort(); }
+static void line_coding(void) {
+    USBD_CDC_ItfTypeDef *cdc = &USBD_Interface_fops_FS;
+    const uint8_t defaults[] = {0x00, 0xc2, 0x01, 0x00, 0, 0, 8};
+    uint8_t requested[] = {0x80, 0x25, 0, 0, 0, 0, 8};
+    uint8_t observed[sizeof defaults] = {0};
+
+    CHECK(cdc->Init() == USBD_OK);
+    CHECK(cdc->Control(CDC_GET_LINE_CODING, observed, sizeof observed) == USBD_OK);
+    CHECK(!memcmp(observed, defaults, sizeof observed));
+    CHECK(cdc->Control(CDC_SET_LINE_CODING, requested, sizeof requested) == USBD_OK);
+    CHECK(cdc->Control(CDC_SET_LINE_CODING, observed, sizeof observed - 1) == USBD_FAIL);
+    CHECK(cdc->Control(CDC_GET_LINE_CODING, observed, sizeof observed) == USBD_OK);
+    CHECK(!memcmp(observed, requested, sizeof observed));
+
+    CHECK(cdc->DeInit() == USBD_OK && cdc->Init() == USBD_OK);
+    CHECK(cdc->Control(CDC_GET_LINE_CODING, observed, sizeof observed) == USBD_OK);
+    CHECK(!memcmp(observed, defaults, sizeof observed));
+}
 int main(void) {
     USB_Device_PollVBUS();
     CHECK(inits == 0 && starts == 0 && deinits == 0);
@@ -73,5 +111,7 @@ int main(void) {
         CHECK(!attached && !prepared && deinits == i+1);
     }
     puts("VBUS absent at boot, removed during initialization, attached, detached and reattached passed.");
+    line_coding();
+    puts("CDC line coding defaults, round trip, bad length, and reinitialization passed.");
     return 0;
 }

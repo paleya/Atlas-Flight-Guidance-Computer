@@ -20,8 +20,10 @@ static uint8_t incoming[PORT_USB], uart_tx[PORT_USB][LINE_CAPACITY], usb_tx[LINE
 static UART_HandleTypeDef *const uart[PORT_USB] = {
     [PORT_GNSS] = &huart1, [PORT_RADIO] = &huart3, [PORT_CAMERA] = &huart4};
 static volatile bool restart[PORT_USB];
-static bool transmitting[PORT_USB];
+static volatile bool transmitting[PORT_USB];
 static uint32_t transmit_at[PORT_USB], transmit_failures[PORT_USB];
+static volatile bool gnss_tx_completed;
+static volatile uint32_t gnss_tx_us;
 
 static void push(Port port, uint8_t byte) {
     Ring *r = &rx[port];
@@ -69,6 +71,14 @@ bool serial_gnss_pop(uint8_t *b, uint32_t *received_us) {
     __DMB();
     r->tail=(r->tail+1)%RX_CAP;
     return true;
+}
+bool serial_gnss_tx_completed(uint32_t *sent_us) {
+    if (!sent_us) return false;
+    taskENTER_CRITICAL();
+    bool completed = gnss_tx_completed;
+    if (completed) *sent_us = gnss_tx_us;
+    taskEXIT_CRITICAL();
+    return completed;
 }
 uint32_t serial_drops(Port p) {
     return (unsigned)p < PORT_COUNT ? rx[p].lost : 0;
@@ -131,6 +141,12 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *u) {
     push(p, incoming[p]);
     arm(p);
 }
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *u) {
+    if (u == &huart1 && transmitting[PORT_GNSS]) {
+        gnss_tx_us = __HAL_TIM_GET_COUNTER(&htim2);
+        gnss_tx_completed = true;
+    }
+}
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *u) {
     if (u != &huart1 && u != &huart3 && u != &huart4) return;
     Port p = u == &huart4 ? PORT_CAMERA : u == &huart1 ? PORT_GNSS : PORT_RADIO;
@@ -168,6 +184,7 @@ bool serial_write(Port port, const uint8_t *data, size_t length) {
             memcpy(uart_tx[port], data, length);
             sent = HAL_UART_Transmit_IT(uart[port], uart_tx[port], (uint16_t)length) == HAL_OK;
             if (sent) {
+                if (port == PORT_GNSS) gnss_tx_completed = false;
                 transmitting[port] = true;
                 transmit_at[port] = HAL_GetTick();
             }

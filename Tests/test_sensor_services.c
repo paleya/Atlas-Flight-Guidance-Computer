@@ -5,7 +5,6 @@
 #include "onboard.h"
 #include "devices.h"
 #include "atlas_bno085.h"
-#include "task.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +21,7 @@ static unsigned outage_step;
 static bool capture_test;
 static unsigned capture_step;
 static uint32_t queued_capture,forwarded_capture;
+static uint32_t gnss_tx_done_us;
 static int statuses[DEV_ADC+1];
 static uint32_t sent_at[8];
 static uint8_t incoming[512];
@@ -40,8 +40,6 @@ void ReadEnvironmentTask(void *);
 void ReadGnssTask(void *);
 
 uint32_t HAL_GetTick(void) { return tick; }
-void taskENTER_CRITICAL(void) {}
-void taskEXIT_CRITICAL(void) {}
 Phase current_phase(void) { return phase; }
 uint32_t setup_generation(void) { return generation; }
 void service_alive(Service s) { CHECK(s==TASK_ENV || s==TASK_GNSS); }
@@ -57,8 +55,8 @@ static const sh2_SensorId_t hub_ids[]={
     SH2_RAW_ACCELEROMETER, SH2_RAW_GYROSCOPE, SH2_RAW_MAGNETOMETER, SH2_ROTATION_VECTOR
 };
 static unsigned pressure_rows[RUN_SECONDS],hub_rows[RUN_SECONDS][4],prom_rows,corrupt_prom_reads;
-static uint32_t pressure_ready,last_pressure,last_hub_report,conversion_delay;
-static unsigned reports_enabled;
+static uint32_t pressure_ready,last_pressure,last_hub_report,conversion_delay,pressure_read_delay;
+static unsigned reports_enabled,pressure_updates;
 static uint8_t last_command,conversion;
 
 static bool pressure_absent(void) {
@@ -93,6 +91,7 @@ int HAL_I2C_Master_Receive(I2C_HandleTypeDef *bus,uint16_t address,uint8_t *data
     } else {
         CHECK(count==3 && last_command==0 && (conversion==0x48 || conversion==0x58));
         CHECK(tick>=pressure_ready);
+        tick+=pressure_read_delay;
         uint32_t raw=conversion==0x48 ? 9085466u : 8569150u;
         if (tick>=PRESSURE_RETURN_MS) raw+=100;
         data[0]=(uint8_t)(raw>>16);
@@ -138,7 +137,7 @@ AtlasStatus AtlasBno085_Service(AtlasBno085 *hub) {
     }
     return ATLAS_OK;
 }
-void estimator_pressure(const Record *r,uint32_t sample_us) { (void)r; (void)sample_us; }
+void estimator_pressure(const Record *r,uint32_t sample_us) { (void)r; (void)sample_us; pressure_updates++; }
 void publish_pressure(Record *r) {
     CHECK(r->kind==PRESSURE && !pressure_absent() && tick/1000<RUN_SECONDS);
     int32_t offset=tick>=PRESSURE_RETURN_MS ? 100 : 0;
@@ -151,7 +150,14 @@ void publish_pressure(Record *r) {
 uint32_t serial_drops(Port p) { CHECK(p==PORT_GNSS); return 0; }
 bool serial_write(Port p,const uint8_t *bytes,size_t n) {
     CHECK(p==PORT_GNSS && n<=UBX_CONFIG_CAPACITY && bytes[2]==6 && bytes[3]==0x8a);
+    /* Model the 8N1 wire interval at the configured 38400 baud. */
+    gnss_tx_done_us=timer.CNT+(uint32_t)((n*10000000u+38399u)/38400u);
     CHECK(attempts<8); sent_at[attempts++]=tick; return true;
+}
+bool serial_gnss_tx_completed(uint32_t *sent_us) {
+    if ((int32_t)(timer.CNT-gnss_tx_done_us)<0) return false;
+    *sent_us=gnss_tx_done_us;
+    return true;
 }
 bool serial_gnss_pop(uint8_t *b,uint32_t *us) {
     if (gnss_flood_test) {
@@ -212,43 +218,55 @@ static void captured_fix(uint32_t capture_us) {
     captured_message(1,7,pvt,sizeof pvt,capture_us);
 }
 static void capture_delay(void) {
+    const uint8_t config[]={6,0x8a};
     CHECK(fixes==forwarded);
     switch (capture_step++) {
-    case 0: {
+    case 0:
         CHECK(gnss_bad==1 && !fixes && statuses[DEV_GNSS]==2);
-        const uint8_t config[]={6,0x8a};
+        CHECK((int32_t)(timer.CNT-gnss_tx_done_us)<0);
+        captured_message(5,1,config,sizeof config,timer.CNT);
+        break;
+    case 1: {
+        CHECK(gnss_bad==1 && !fixes && statuses[DEV_GNSS]==2);
+        tick+=40; timer.CNT=tick*1000;
+        unsigned first=write_index;
+        captured_message(5,1,config,sizeof config,timer.CNT);
+        incoming_capture[first]=gnss_tx_done_us-1u; /* Began before TX finished. */
+        break;
+    }
+    case 2:
+        CHECK(gnss_bad==1 && !fixes && statuses[DEV_GNSS]==2);
         captured_message(5,1,config,sizeof config,timer.CNT);
         captured_fix(timer.CNT-100000u); /* Inclusive 100 ms boundary. */
         break;
-    }
-    case 1:
+    case 3:
         CHECK(gnss_bad==1 && fixes==1 && statuses[DEV_GNSS]==0);
         CHECK(forwarded_capture==queued_capture);
         tick+=3001; timer.CNT=tick*1000;
         captured_fix(timer.CNT-100001u); /* Backlog must not refresh transport freshness. */
         break;
-    case 2:
+    case 4:
         CHECK(gnss_bad==2 && fixes==1 && statuses[DEV_GNSS]==1);
         captured_fix(timer.CNT+1u); /* A future capture is not an age of zero. */
         break;
-    case 3:
+    case 5:
         CHECK(gnss_bad==3 && fixes==1 && statuses[DEV_GNSS]==1);
         captured_fix(timer.CNT);
         break;
-    case 4:
+    case 6:
         CHECK(gnss_bad==3 && fixes==2 && statuses[DEV_GNSS]==0);
         CHECK(forwarded_capture==queued_capture);
         timer.CNT=50;
         captured_fix(UINT32_MAX-24u); /* Fresh 75 us old sample across TIM2 wrap. */
         break;
-    case 5:
+    case 7:
         CHECK(gnss_bad==3 && fixes==3 && statuses[DEV_GNSS]==0);
         CHECK(forwarded_capture==UINT32_MAX-24u);
         timer.CNT=75;
         captured_fix(timer.CNT-100001u); /* Stale sample across the same wrap. */
         break;
     default:
-        CHECK(capture_step==7 && gnss_bad==4 && fixes==3 && statuses[DEV_GNSS]==0);
+        CHECK(capture_step==9 && gnss_bad==4 && fixes==3 && statuses[DEV_GNSS]==0);
         longjmp(finished,1);
     }
 }
@@ -278,6 +296,7 @@ void osDelay(uint32_t ms) {
     if (outage_step) {
         if (outage_step==1) {
             CHECK(attempts==5 && statuses[DEV_GNSS]==2);
+            tick+=40; timer.CNT=tick*1000;
             message(5,1,config,2,false); /* Acknowledge the new request without sending NAV-PVT. */
         } else if (outage_step==2) {
             CHECK(statuses[DEV_GNSS]==1);
@@ -353,7 +372,7 @@ void osDelay(uint32_t ms) {
     }
 }
 static void test_capture_age(void) {
-    tick=4294967u; timer.CNT=tick*1000; /* Timer wraps before the matching ACK. */
+    tick=4294960u; timer.CNT=tick*1000; /* Timer wraps while the request is still sending. */
     attempts=fixes=forwarded=0;
     read_index=write_index=0;
     capture_test=true;
@@ -362,7 +381,7 @@ static void test_capture_age(void) {
     captured_message(5,1,config,sizeof config,timer.CNT-1u);
     captured_fix(timer.CNT-100001u);
     if (!setjmp(finished)) { ReadGnssTask(NULL); CHECK(false); }
-    CHECK(capture_step==7 && attempts==1);
+    CHECK(capture_step==9 && attempts==1);
 }
 static void test_sensor_boundaries(void) {
     sensor_boundary_test=true;
@@ -404,6 +423,25 @@ static void test_sensor_boundaries(void) {
     CHECK(ms_poll() && conversion==0x58 && pressure_rows[1]==1);
     tick+=10; CHECK(ms_poll() && conversion==0x48);
     tick+=10; CHECK(ms_poll() && pressure_rows[1]==2);
+
+    for (unsigned late_pressure=0;late_pressure<2;late_pressure++) {
+        unsigned second=2+late_pressure, updates=pressure_updates;
+        tick=1000*second;
+        CHECK(ms_start());
+        if (late_pressure) { tick+=10; CHECK(ms_poll() && conversion==0x48); }
+        /* The read begins at 105 ms but completes after the 110 ms limit. */
+        tick+=105; pressure_read_delay=15;
+        CHECK(ms_poll() && conversion==0x58);
+        CHECK(!pressure_rows[second] && pressure_updates==updates);
+        pressure_read_delay=0;
+        tick+=10; CHECK(ms_poll() && conversion==0x48);
+        tick+=10; CHECK(ms_poll() && pressure_rows[second]==1 && pressure_updates==updates+1);
+    }
+    tick=4000;
+    CHECK(ms_start());
+    tick+=10; CHECK(ms_poll() && conversion==0x48);
+    tick+=95; pressure_read_delay=15;
+    CHECK(ms_poll() && pressure_rows[4]==1); /* Exact age limit remains valid. */
     puts("Pressure conversion timing, clock wrap and partial hub silence/recovery passed");
 }
 int main(int argc,char **argv) {

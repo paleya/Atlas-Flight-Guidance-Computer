@@ -26,9 +26,13 @@ globalThis.setInterval=fn=>{refresh=fn;return 0};
 let incoming,transmitted,closed=false;
 let holdWrites=false, releaseWrite=null, writeCalls=0, abortedWrites=0;
 let waitForClose = null;
+let serialInputUnavailable = false;
+function serialInput() {
+  return new ReadableStream({start(control) { incoming = control; }});
+}
 const serialPort={
   async open(){
-    this.readable=new ReadableStream({start(control){incoming=control}});
+    this.readable = serialInputUnavailable ? null : serialInput();
     this.writable=new WritableStream({
       write(bytes){
         writeCalls++;
@@ -458,3 +462,99 @@ assert.equal(byId('coords').textContent, '1.00000, 2.00000');
 assert.deepEqual(chartMarkers, {history: 1, track: 1});
 await byId('connect').onclick();
 console.log('CSV replay survives USB teardown and live charts include interleaved measurements.');
+
+for (const measurements of ['pvt_hex=ab', 'pvt_hex=' + 'a'.repeat(3200)]) {
+  const ascent = [1,3,7,12,15,16,14,10,7,3,1].map((up, i) =>
+    [i * 2 + 1, 2000 + i * 600, '', 'ascent', 'nav_track',
+      'fix=3 ok=1 lat_e7=0 lon_e7=0 vd_mm_s=' + (-1000 * up)].join(','));
+  ascent.splice(5, 0, '10,4650,,ascent,gnss,' + measurements);
+  ascent.push('23,9000,,descent,phase,previous=2 current=4');
+  await openCsv('damaged-ascent.csv', csvHeader + ascent.join('\n') + '\n');
+  assert.equal(byId('quality').textContent, '1 rejected record');
+  byId('scrub').value = '2';
+  byId('scrub').oninput();
+  assert.equal(byId('phase').textContent, 'Ascent');
+  assert.match(byId('clock').textContent, /boost\/coast unresolved/);
+}
+
+await openCsv('G0000000.CSV', csvHeader + [
+  '1,5,,calibration,boot,schema=1 role=0',
+  '2,600,,calibration,health,log_drops=0',
+  '3,1300,,on-pad,phase,previous=0 current=1',
+  '1,9,,calibration,boot,schema=1 role=0',
+  '5,700,,calibration,health,log_drops=0',
+  '1,9,,calibration,boot,schema=1 role=0',
+  '3,100,,calibration,health,log_drops=1',
+].join('\n') + '\n');
+const bootControl = byId('replay-boot-control'), bootSelector = byId('replay-boot');
+assert.equal(bootControl.hidden, false);
+assert.deepEqual(bootSelector.children.map(option => option.textContent), ['Boot 1', 'Boot 2', 'Boot 3']);
+assert.equal(bootSelector.value, '2');
+assert.equal(byId('phase').textContent, 'Calibration');
+assert.equal(byId('records').textContent, '2 records');
+bootSelector.value = '0';
+bootSelector.onchange();
+assert.equal(byId('phase').textContent, 'On-Pad');
+assert.equal(byId('records').textContent, '3 records');
+assert.equal(byId('replay-time').textContent, '00:00:01');
+bootSelector.value = '1';
+bootSelector.onchange();
+assert.equal(byId('phase').textContent, 'Calibration');
+assert.equal(byId('records').textContent, '2 records');
+assert.equal(byId('replay-time').textContent, '00:00:00');
+await openCsv('A0000000.CSV', csvHeader + beforeDamage);
+assert.equal(bootControl.hidden, true);
+assert.equal(byId('records').textContent, '1 records');
+console.log('A ground mirror CSV can replay each confirmed recorder boot.');
+
+closed = false;
+await byId('connect').onclick();
+await receive('D1,1,0,,calibration,boot,schema=1');
+const brokenInput = incoming;
+const interruptedFrame = frame('D1,2,50,,calibration,health,log_drops=1');
+brokenInput.enqueue(new TextEncoder().encode(interruptedFrame.slice(0, 15)));
+await new Promise(resolve => setImmediate(resolve));
+serialPort.readable = serialInput();
+brokenInput.error(new Error('recoverable parity error'));
+incoming.enqueue(new TextEncoder().encode(interruptedFrame.slice(15)));
+await receive('D1,3,100,,calibration,health,log_drops=0');
+assert.equal(closed, false);
+assert.equal(byId('mode').textContent, 'USB connected');
+assert.equal(byId('records').textContent, '2 records');
+
+Object.assign(byId('hz'), {value: '4.8e3', valueAsNumber: 4800});
+Object.assign(byId('duration'), {value: '100.0', valueAsNumber: 100});
+Object.assign(byId('reference'), {value: '1.01325e5', valueAsNumber: 101325});
+for (const [cmd, args] of [['BEEP', ['4800', '100']], ['REF', ['101325']]]) {
+  await controls.find(b => b.dataset.cmd === cmd).onclick();
+  const [, id, ...request] = unframe(transmitted.trimEnd()).split(',');
+  assert.deepEqual(request, [cmd, ...args]);
+  await receive('A1,' + id + ',OK');
+}
+incoming.close();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(closed, true);
+assert.equal(byId('connect').textContent, 'Connect USB');
+
+serialInputUnavailable = true;
+closed = false;
+await byId('connect').onclick();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(closed, true);
+assert.equal(serialPort.writable.locked, false);
+assert.equal(byId('connect').textContent, 'Connect USB');
+serialInputUnavailable = false;
+
+await byId('connect').onclick();
+assert.equal(byId('mode').textContent, 'USB connected');
+await receive('D1,1,0,,coast,height,relative_mm=32000 relative_valid=1');
+assert.equal(byId('alt').textContent, '32.0');
+await receive('D1,2,500,,coast,flight_status,pressure_trusted=0');
+assert.equal(byId('alt-source').textContent, 'No fresh altitude source');
+await receive('D1,3,1000,,coast,flight_status,pressure_trusted=1');
+assert.equal(byId('alt-source').textContent, 'No fresh altitude source');
+await receive('D1,4,1000,,coast,flight_status,pressure_trusted=0');
+await receive('D1,5,1100,,coast,height,relative_mm=35000 relative_valid=1');
+assert.equal(byId('alt').textContent, '35.0');
+await byId('connect').onclick();
+console.log('USB input recovers or closes cleanly, integer commands use decimal wire values, and pressure fallback respects observation order.');

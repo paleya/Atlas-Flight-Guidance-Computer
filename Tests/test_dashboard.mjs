@@ -174,6 +174,7 @@ function receiverRow(seq, ms, tow, {valid = true, day = 20, summary = ''} = {}) 
   const p = Buffer.from(lastGood.v.pvt_hex, 'hex');
   p.writeUInt32LE(tow, 0);
   p[7] = day; // November 2026 in the fixture
+  if (day === null) p[11] &= ~1;
   p[21] = valid ? 1 : 0;
   return parseRow(seq + ',' + ms + ',,calibration,gnss,' + summary + 'pvt_hex=' + p.toString('hex'));
 }
@@ -256,6 +257,29 @@ replayedEpochs.add(receiverRow(23,22000,11000));
 assert.equal(replayedEpochs.lastFix.ms,22000);
 replayedEpochs.add(receiverRow(24,23000,12000,{day:19})); // Previous receiver date is replay.
 assert.equal(replayedEpochs.lastFix.ms,22000);
+
+const receiverAfterOutage = new Session();
+const monday = receiverRow(1, 0, 86418000, {day: 16});
+const saturday = receiverRow(3, 432000000, 518418000, {day: 21});
+receiverAfterOutage.add(monday);
+receiverAfterOutage.add(receiverRow(2, 1000, 518418000, {day: 21}));
+assert.equal(receiverAfterOutage.latest.gnss, monday);
+receiverAfterOutage.add(saturday);
+assert.equal(receiverAfterOutage.latest.gnss, saturday);
+assert.equal(receiverAfterOutage.lastFix, saturday);
+
+const intermittentDate = new Session();
+const datedFix = receiverRow(1, 0, 100000, {day: 23});
+const timeOnlyFix = receiverRow(2, 100, 100100, {day: null});
+intermittentDate.add(datedFix);
+intermittentDate.add(timeOnlyFix);
+assert.equal(intermittentDate.latest.gnss, timeOnlyFix);
+intermittentDate.add(receiverRow(3, 200, 100200, {day: 16}));
+assert.equal(intermittentDate.latest.gnss, timeOnlyFix);
+assert.equal(intermittentDate.lastFix, timeOnlyFix);
+const resumedDate = receiverRow(4, 300, 100300, {day: 23});
+intermittentDate.add(resumedDate);
+assert.equal(intermittentDate.latest.gnss, resumedDate);
 
 const capturedGyro = new Session();
 function gyro(seq, ms, sample, count) {

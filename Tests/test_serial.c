@@ -51,6 +51,7 @@ static void incoming(UART_HandleTypeDef *u,uint8_t value) {
     uint8_t *destination=receiving[index_of(u)]; CHECK(destination);
     *destination=value; HAL_UART_RxCpltCallback(u);
 }
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *u);
 int main(void) {
     huart1.gState=huart3.gState=huart4.gState=HAL_UART_STATE_READY;
     serial_begin();
@@ -83,6 +84,19 @@ int main(void) {
     CHECK(serial_write(PORT_CAMERA,message,sizeof message));
     tick+=500; serial_rearm(); CHECK(tx_aborts[2]==1 && serial_writable(PORT_CAMERA));
     CHECK(serial_writable(PORT_GNSS));
+    CHECK(!serial_gnss_tx_completed(NULL) && !serial_gnss_tx_completed(&us));
+    CHECK(serial_write(PORT_GNSS,message,sizeof message));
+    CHECK(!serial_gnss_tx_completed(&us));
+    HAL_UART_TxCpltCallback(&huart3);
+    CHECK(!serial_gnss_tx_completed(&us));
+    huart1.gState=HAL_UART_STATE_READY; timer.CNT=0;
+    HAL_UART_TxCpltCallback(&huart1); timer.CNT=10;
+    CHECK(serial_gnss_tx_completed(&us) && us==0);
+    CHECK(serial_write(PORT_GNSS,message,sizeof message) && !serial_gnss_tx_completed(&us));
+    tick+=500; serial_rearm();
+    CHECK(tx_aborts[0]==1 && !serial_gnss_tx_completed(&us));
+    HAL_UART_TxCpltCallback(&huart1);
+    CHECK(!serial_gnss_tx_completed(&us));
 
     CHECK(!serial_writable(PORT_USB) && !serial_write(PORT_USB,message,sizeof message));
     hUsbDeviceFS.dev_state=USBD_STATE_CONFIGURED;

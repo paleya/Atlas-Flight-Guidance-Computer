@@ -175,7 +175,7 @@ On landing, monitor the latest valid position's timestamp/age rather than assumi
 
 Power down before removing cards. Preserve flight `A*.CSV`, ground `G*.CSV`, image manifest and camera files. Ground mirror files retain vehicle timestamps and sequence numbers for received telemetry. Use the recorder’s card to measure retained sensor rates. Ground logging has no operator flush/stop control. Cutting ground power may lose its unsynced tail.
 
-Use **Open CSV** for offline review; `Tests/synthetic-bench.csv` is an explicitly synthetic practice dataset. Replayed data are not evidence of the currently attached vehicle's status. Close the server terminal when finished; reconnect live USB deliberately for a new session.
+Use **Open CSV** for offline review. If a ground mirror contains multiple confirmed recorder boots, choose one with **Recorder boot**. The newest boot opens by default. `Tests/synthetic-bench.csv` is a synthetic practice dataset. Replayed data are not evidence of the currently attached vehicle's status. Close the server terminal when finished; reconnect live USB deliberately for a new session.
 
 <!-- pagebreak -->
 

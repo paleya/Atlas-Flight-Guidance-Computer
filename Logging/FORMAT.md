@@ -229,7 +229,7 @@ In completed CSV replay the dashboard examines the recorded upward-speed history
 
 The `rail_check` fields use 0 for unverified, 1 for low, 2 for in range and 3 for high. The `sensor_check` fields use 0 for missing or stale evidence, 1 for a plausible sample and 2 for a reading to inspect. The bench checks cover stationary inertial measurements, magnetic ADC range, compensated pressure, rotation-quaternion norm and quality, and GNSS fix validity. The separate device rows describe driver setup. [Voltage limits and sensor calibration](../Core/BOARD.md#adc-measurements)
 
-Calibration camera commands use `CAM,START`, `CAM,STOP`, `CAM,CONFIRM_STANDBY` and `CAM,CONFIRM_RECORDING`. The latter two enter the mode observed on the camera. The `camera` record reports connectivity, feature bits, desired mode, command status and assumed mode. Mode values are 0 unknown, 1 standby and 2 recording. Status values 0–6 mean offline, ready, pending, sent, observed mode needed, unsupported and operator-confirmed. A camera command can return `NO_CAMERA`, `CAM_MODE_UNKNOWN` or `UNSUPPORTED`. `RADIO_ONLY` indicates a lifecycle or radio-check command arrived on direct USB. [Camera integration](../Core/BOARD.md#camera-recording)
+Calibration camera commands use `CAM,START`, `CAM,STOP`, `CAM,CONFIRM_STANDBY` and `CAM,CONFIRM_RECORDING`. The latter two enter the mode observed on the camera and return `CAM_BUSY` while a mode transmission is in progress. The `camera` record reports connectivity, feature bits, desired mode, command status and assumed mode. Mode values are 0 unknown, 1 standby and 2 recording. Status values 0–6 mean offline, ready, pending, sent through the UART, observed mode needed, unsupported and operator-confirmed. A camera command can also return `NO_CAMERA`, `CAM_MODE_UNKNOWN` or `UNSUPPORTED`. `RADIO_ONLY` indicates a lifecycle or radio-check command arrived on direct USB. [Camera integration](../Core/BOARD.md#camera-recording)
 
 `radio` records contain raw modem RSSI, remote RSSI, TX buffer availability, noise and packet correction counters when the modem injects valid MAVLink RADIO_STATUS. These fields are absent between reports. The ground diagnostic frame reports RSSI as -1 if unavailable. The dashboard shows stale fixes and distinguishes an unknown continuity indication from open or closed. [MAVLink RADIO_STATUS](https://mavlink.io/en/messages/common#RADIO_STATUS)
 
@@ -273,13 +273,15 @@ The dashboard also displays chip-frame angular velocity from the LSM6 gyro. It a
 
 The offline tool reads full aircraft logs. Its reference origin is the first valid geodetic 3D fix, using WGS 84 ellipsoidal heights. GNSS-reported N/E/D velocity is rotated into the same fixed East–North–Up frame. Acceleration is the finite difference between valid velocity epochs. Invalid fixes and long gaps break the derivative interval. Spherical columns express each vector's magnitude, azimuth clockwise from north, and elevation above the horizontal plane. Undefined angles and unavailable derivatives are empty.
 
-For gaps of half a GPS week or more, the exporter can use the receiver calendar and recorder uptime to distinguish a forward epoch from a replayed packet.
+For gaps of half a GPS week or more, the exporter can use the receiver calendar and recorder uptime to distinguish a forward epoch from a replayed packet. Fixes missing the date leave the last valid receiver calendar reference available.
 
 Full NAV-PVT records expose receiver time, horizontal and vertical accuracy, two-dimensional ground speed, course over ground, course accuracy and position DOP in the dashboard. Those details carry the age of their own sample. The estimates CSV additionally includes receiver fix type, satellite count and GPS time of week. The receiver calendar and accepted laptop UTC are independent clock sources. [u-blox M9 NAV-PVT field definitions](https://content.u-blox.com/sites/default/files/u-blox-M9-SPG-4.04_InterfaceDescription_UBX-21022436.pdf)
 
 The vertical filter tracks MSL height and upward speed. It uses reported GNSS accuracy with lower variance bounds and a pressure-height measurement referenced to an overlapping GNSS fix. The pressure noise assumption is 3 m. The filter restarts after a gap. These are descriptive post-flight estimates, with explicit measurement assumptions and no actuator interface.
 
 The default MSL filter and optional pad-relative filter exclude pressure marked `pressure_trusted=0`, including when establishing their pressure references. Older logs without a trust flag use the recorded pressure. The pressure-only export retains recorded samples for diagnosis.
+
+Usable GNSS and pressure observations remain in the export when optional row metadata is damaged. Malformed UTC is empty and a malformed phase is `unknown`.
 
 ### Pressure history without GNSS
 

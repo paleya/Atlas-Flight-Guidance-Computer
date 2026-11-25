@@ -1,5 +1,6 @@
 export const header = 'sequence,uptime_ms,utc_ms,phase,record,measurements';
 export const motionFreshMs = 1500;
+const gpsWeekMs = 604800000, dayMs = 86400000;
 
 export function crc(text) {
   let crc = 0xffff;
@@ -77,11 +78,11 @@ function decodeReceiver(hex) {
   const towMs = view.getUint32(0, true);
   const lon = view.getInt32(24, true), lat = view.getInt32(28, true);
   const valid3d = [3, 4].includes(bytes[20]) && Boolean(bytes[21] & 1) && !(bytes[78] & 1) &&
-      towMs < 604800000 && Math.abs(lat) <= 900000000 && Math.abs(lon) <= 1800000000;
+      towMs < gpsWeekMs && Math.abs(lat) <= 900000000 && Math.abs(lon) <= 1800000000;
   return {
     towMs,
     date: validDate ? date : null,
-    epochDay: validDate ? midnight / 86400000 : null,
+    epochDay: validDate ? midnight / dayMs : null,
     time: valid & 2 ? [bytes[8], bytes[9], bytes[10]].map(pad).join(':') : null,
     resolved: Boolean(valid & 4),
     timeAccuracyNs: view.getUint32(12, true),
@@ -172,6 +173,18 @@ function duplicateOrOlder(seq, ms, previous) {
       (previous.ms === ms && !laterSequence(seq, previous.seq)));
 }
 
+function receiverAdvance(tow, previousTow) {
+  return (tow + gpsWeekMs - previousTow) % gpsWeekMs;
+}
+
+// Use recorder time to unwrap multi-day intervals. Allow publication jitter and clock drift.
+function coherentLongReceiverGap(advance, elapsed) {
+  const weeks = Math.round((elapsed - advance) / gpsWeekMs);
+  const receiverElapsed = advance + weeks * gpsWeekMs;
+  return receiverElapsed >= gpsWeekMs / 2 && Math.abs(receiverElapsed - elapsed) <= 3500 + elapsed / 1000 ?
+      receiverElapsed : null;
+}
+
 export function atOrAfter(record, earlier) {
   if (!record) return false;
   if (!earlier || record.ms !== earlier.ms) return !earlier || record.ms > earlier.ms;
@@ -216,11 +229,12 @@ export class Session {
     this.lastFix = null;
     this.lastGnssLoss = null;
     this.lastMotionLoss = null;
+    this.lastPressureLoss = null;
     this.lastGnssPacket = null;
     this.lastMotionPacket = null;
     this.lastReceiverTow = null;
-    this.lastReceiverDay = null;
     this.lastReceiverMs = null;
+    this.datedReceiver = null;
     this.gnssSegment = 0;
     this.chartSegments = {relative: 0, estimated: 0, track: 0, msl: 0, speed: 0, filtered: 0};
     this.summaryMismatches = 0;
@@ -249,7 +263,11 @@ export class Session {
     if (position(this.latest.gnss)) this.gnssSegment++;
     delete this.latest.gnss;
   }
-  add(r) {
+  restart(onRestart) {
+    if (onRestart) onRestart(Object.assign(new Session(), this));
+    Object.assign(this, new Session(), {generation: this.generation + 1});
+  }
+  add(r, onRestart) {
     let slot = r.kind;
     if (r.kind === 'nav_track' || r.kind === 'location')
       slot = 'gnss';
@@ -262,7 +280,7 @@ export class Session {
     const boot = r.kind === 'boot' && r.seq === 1 && r.phase === 'calibration';
     if (boot && this.last) {
       if (existing && existing.ms !== r.ms) {
-        Object.assign(this, new Session(), {generation: this.generation + 1});
+        this.restart(onRestart);
       } else if (behind) {
         this.pendingBoot = r;
         return;
@@ -273,7 +291,7 @@ export class Session {
       if (behind && slot !== 'gnss' && existing && this.startupTimes.get(r.seq) !== r.ms &&
           r.ms < existing.ms && r.seq < existing.seq && r.seq > 1 &&
           r.ms >= candidate.ms && r.phase === 'calibration') {
-        Object.assign(this, new Session(), {generation: this.generation + 1});
+        this.restart(onRestart);
         this.add(candidate);
       }
     }
@@ -305,6 +323,7 @@ export class Session {
     }
     let observation = r;
     if (slot === 'flight_status' && recorderFixIssue(r, null, r.ms)) this.lastGnssLoss = r;
+    if (slot === 'flight_status' && r.v.pressure_trusted === 0) this.lastPressureLoss = r;
     if (slot === 'estimator_status' && r.v.valid === 0) this.lastMotionLoss = r;
     if (slot === 'flight_status' && this.latest.gnss && position(this.latest.gnss) &&
         recorderFixIssue(r, this.latest.gnss, r.ms) &&
@@ -329,22 +348,25 @@ export class Session {
       this.lastGnssPacket = r;
       if (r.summaryMismatch) this.summaryMismatches++;
       if (r.receiver && position(r)) {
-        // Equal time-of-week can also recur on a different GPS week.
-        const day = r.receiver.epochDay;
-        const delta = (r.receiver.towMs + 604800000 - this.lastReceiverTow) % 604800000;
-        const dayDelta = day !== null && this.lastReceiverDay !== null ? day - this.lastReceiverDay : null;
+        const {epochDay: day, towMs: tow} = r.receiver;
+        const dated = this.datedReceiver;
+        const delta = receiverAdvance(tow, this.lastReceiverTow);
+        const dayDelta = day !== null && dated ? day - dated.day : null;
         const elapsed = this.lastReceiverMs === null ? 0 : r.ms - this.lastReceiverMs;
-        const newWeek = dayDelta !== null && dayDelta >= 7 && elapsed >= 604800000 &&
-            Math.abs(dayDelta * 86400000 - elapsed) < 86400000;
+        const datedGap = dayDelta !== null && dayDelta >= 3 ?
+            coherentLongReceiverGap(receiverAdvance(tow, dated.tow), r.ms - dated.ms) : null;
+        const longGap = datedGap !== null && Math.abs(dayDelta * dayMs - datedGap) < dayMs &&
+            coherentLongReceiverGap(delta, elapsed) !== null;
         const forward = this.lastReceiverTow === null ||
-            (delta > 0 && delta < 302400000 && (dayDelta === null || dayDelta >= 0));
-        if (!forward && !newWeek) {
+            (delta > 0 && delta < gpsWeekMs / 2 && (dayDelta === null || dayDelta >= 0));
+        if (!forward && !longGap) {
           observation = this.latest.gnss;
-          if (this.lastReceiverDay === null) this.lastReceiverDay = day;
+          if (!dated && day !== null && delta === 0 && elapsed <= 3500)
+            this.datedReceiver = {day, tow, ms: this.lastReceiverMs};
         } else {
-          this.lastReceiverTow = r.receiver.towMs;
-          this.lastReceiverDay = day;
+          this.lastReceiverTow = tow;
           this.lastReceiverMs = r.ms;
+          if (day !== null) this.datedReceiver = {day, tow, ms: r.ms};
         }
       }
       if (position(this.latest.gnss) && !position(observation)) this.gnssSegment++;
@@ -402,6 +424,7 @@ export class Session {
   snapshot() {
     return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix, gnssSegment: this.gnssSegment,
       lastGnssLoss: this.lastGnssLoss, lastMotionLoss: this.lastMotionLoss,
+      lastPressureLoss: this.lastPressureLoss,
       chartSegments: {...this.chartSegments}};
   }
 }

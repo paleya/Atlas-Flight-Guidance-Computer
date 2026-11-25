@@ -388,6 +388,7 @@ td:last-child {
 
 .timeline {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 14px;
   background: #e8eee9;

@@ -23,6 +23,7 @@
 
 /* USER CODE BEGIN INCLUDE */
 #include "serial.h"
+#include <string.h>
 
 /* USER CODE END INCLUDE */
 
@@ -95,6 +96,9 @@ uint8_t UserRxBufferFS[APP_RX_DATA_SIZE];
 uint8_t UserTxBufferFS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
+/* CDC line coding is a seven-byte request payload independent of the radio UART. */
+static const uint8_t default_line_coding[] = {0x00, 0xc2, 0x01, 0x00, 0, 0, 8}; /* 115200, 8N1 */
+static uint8_t line_coding[sizeof default_line_coding];
 
 /* USER CODE END PRIVATE_VARIABLES */
 
@@ -154,6 +158,7 @@ static int8_t CDC_Init_FS(void)
 {
   /* USER CODE BEGIN 3 */
   serial_usb_reset();
+  memcpy(line_coding, default_line_coding, sizeof line_coding);
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
@@ -223,12 +228,14 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
   /* 6      | bDataBits  |   1   | Number Data bits (5, 6, 7, 8 or 16).          */
   /*******************************************************************************/
     case CDC_SET_LINE_CODING:
-
-    break;
+      if (pbuf == NULL || length != sizeof line_coding) return USBD_FAIL;
+      memcpy(line_coding, pbuf, sizeof line_coding);
+      break;
 
     case CDC_GET_LINE_CODING:
-
-    break;
+      if (pbuf == NULL || length != sizeof line_coding) return USBD_FAIL;
+      memcpy(pbuf, line_coding, sizeof line_coding);
+      break;
 
     case CDC_SET_CONTROL_LINE_STATE:
 

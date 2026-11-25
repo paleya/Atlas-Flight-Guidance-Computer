@@ -9,6 +9,8 @@ bool serial_pop_timed(Port port, uint8_t *value, uint32_t *received_ms);
 /* GNSS receive-IRQ timestamp on the PPS/IMU timebase. Packet completion uses
  * the timestamp of its final checksum byte, not parser task execution time. */
 bool serial_gnss_pop(uint8_t *byte, uint32_t *received_us);
+/* Completion of the last accepted GNSS write on the GNSS RX clock. */
+bool serial_gnss_tx_completed(uint32_t *sent_us);
 void serial_usb_rx(const uint8_t *data, size_t length);
 void serial_usb_reset(void);
 bool serial_writable(Port port);

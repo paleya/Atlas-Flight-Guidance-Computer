@@ -29,6 +29,7 @@ static unsigned servo_requests,pyro_requests;
 static bool hil_active;
 static unsigned hil_requests;
 static uint32_t receive_drops[PORT_COUNT];
+static uint32_t transmit_failures[PORT_COUNT];
 bool hil_enabled(void) { return hil_active; }
 const char *hil_request(HilOperation op,uint32_t id,uint32_t value,const int32_t args[6],unsigned source) {
     (void)id; (void)value; (void)args; (void)source; hil_requests++;
@@ -107,6 +108,7 @@ bool serial_write(Port port, const uint8_t *bytes, size_t length) {
 }
 void serial_rearm(void) {}
 uint32_t serial_drops(Port port) { return receive_drops[port]; }
+uint32_t serial_tx_failures(Port port) { return transmit_failures[port]; }
 uint64_t uptime_ms(void) { return tick; }
 void publish(Record *r) {
     r->sequence = ++sequence;
@@ -343,6 +345,41 @@ static void camera_link(bool toggle) {
     if (toggle) CHECK(!cam->output[0] && latest[CAMERA_STATUS].value[3] == 4);
     else CHECK(!memcmp(cam->output, stop, sizeof stop));
 }
+static void camera_tx_timeout(bool toggle) {
+    const uint8_t start[] = {0xcc, 1, 3, 0x98};
+    const uint8_t shutter[] = {0xcc, 1, 1, 0xe7};
+    const uint8_t info[] = {0xcc, 1, toggle ? 1 : 0xc0, 0, toggle ? 0x82 : 0x9d};
+    Cable *cam = &cable[PORT_CAMERA];
+    poll(10);
+    camera_info(info, sizeof info);
+    poll(20);
+    if (toggle) {
+        feed(PORT_RADIO, "C1,35,CAM,CONFIRM_STANDBY");
+        poll(40);
+    }
+    phase = ON_PAD;
+    poll(50);
+    CHECK(!memcmp(cam->output, toggle ? shutter : start, sizeof start));
+    CHECK(latest[CAMERA_STATUS].value[3] == 2); /* Pending UART completion. */
+    cam->blocked = true;
+    poll(549);
+    CHECK(latest[CAMERA_STATUS].value[3] == 2);
+
+    cam->blocked = false;
+    transmit_failures[PORT_CAMERA]++;
+    poll(550);
+    if (toggle) {
+        CHECK(!cam->output[0] && latest[CAMERA_STATUS].value[3] == 4);
+        CHECK(latest[CAMERA_STATUS].value[4] == 0);
+        poll(552);
+        CHECK(!cam->output[0]);
+    } else {
+        CHECK(!memcmp(cam->output, start, sizeof start));
+        poll(552);
+        CHECK(!cam->output[0] && latest[CAMERA_STATUS].value[3] == 3);
+        CHECK(latest[CAMERA_STATUS].value[4] == 2);
+    }
+}
 static void ground_link(void) {
     const char *data = "D1,17,500,1795200000500,calibration,devices,lsm6=0";
     feed(PORT_RADIO, data);
@@ -571,6 +608,10 @@ static void outage_telemetry(void) {
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "outage")) { outage_telemetry(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "receive-boundaries")) { receive_boundaries(); return 0; }
+    if (argc == 2 && (!strcmp(argv[1], "direct-tx-timeout") || !strcmp(argv[1], "toggle-tx-timeout"))) {
+        camera_tx_timeout(!strcmp(argv[1], "toggle-tx-timeout"));
+        return 0;
+    }
     if (argc == 2) camera_link(!strcmp(argv[1], "toggle"));
     else if (ATLAS_GROUND) ground_link();
     else recorder_link();

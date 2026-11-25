@@ -100,6 +100,54 @@ static void quarantine_replay(void) {
     }
     same();
 }
+static void gnss_ordering_expiry(void) {
+    const float outlier[3]={10000.0f,0,0};
+    for (unsigned rejected=0;rejected<2;rejected++) {
+        worker=(NavReplayWorker){0}; init(&live); init(&reference);
+        tick(&live); tick(&reference);
+        uint32_t previous=live.history[live.head].time_us;
+        tick(&live); tick(&reference);
+        uint32_t epoch=live.history[live.head].time_us;
+        const float *position=rejected ? outlier : p;
+        EskfResult expected=rejected ? ESKF_REJECTED : ESKF_OK;
+        CHECK(nav_gnss_begin(&reference,epoch,position,v,var)==expected);
+        CHECK(nav_async_begin(&shared,&worker,generation,epoch,position,v,var)==expected);
+        if (!rejected) {
+            CHECK(nav_replay_advance(&reference,0)==ESKF_OK);
+            CHECK(nav_async_advance(&shared,&worker,0)==ESKF_OK);
+        }
+        CHECK(nav_gnss_begin(&reference,epoch,p,v,var)==ESKF_STALE);
+        CHECK(nav_async_begin(&shared,&worker,generation,epoch,p,v,var)==ESKF_STALE);
+        CHECK(nav_gnss_begin(&reference,previous,p,v,var)==ESKF_STALE);
+        CHECK(nav_async_begin(&shared,&worker,generation,previous,p,v,var)==ESKF_STALE);
+        for (unsigned i=0;i<NAV_HISTORY;i++) { tick(&live); tick(&reference); }
+
+        /* Model a healthy recent window after a long GNSS outage without
+         * integrating millions of unrelated IMU updates in this fixture. */
+        for (unsigned i=0;i<NAV_HISTORY;i++) {
+            live.history[i].time_us+=UINT32_C(1)<<31;
+            reference.history[i].time_us+=UINT32_C(1)<<31;
+        }
+        epoch=live.history[live.head].time_us;
+        CHECK(nav_gnss_begin(&reference,epoch,p,v,var)==ESKF_OK);
+        CHECK(nav_async_begin(&shared,&worker,generation,epoch,p,v,var)==ESKF_OK);
+        CHECK(nav_replay_advance(&reference,0)==ESKF_OK);
+        CHECK(nav_async_advance(&shared,&worker,0)==ESKF_OK);
+        same();
+    }
+    /* The motion owner retires the matched slot during the GNSS update.
+     * Catch-up can still succeed, but that old epoch needs no ordering state. */
+    worker=(NavReplayWorker){0}; init(&live); init(&reference);
+    uint32_t epoch=live.history[0].time_us;
+    for (unsigned i=1;i<NAV_HISTORY;i++) { tick(&live); tick(&reference); }
+    inject_ticks=1; injecting=true;
+    if (!(unlock_count%2u)) unlock_count++;
+    CHECK(nav_async_begin(&shared,&worker,generation,epoch,p,v,var)==ESKF_OK);
+    injecting=false;
+    CHECK(live.tick==NAV_HISTORY && !live.have_gnss);
+    CHECK(nav_async_advance(&shared,&worker,NAV_HISTORY)==ESKF_OK);
+    CHECK(nav_async_begin(&shared,&worker,generation,epoch,p,v,var)==ESKF_STALE);
+}
 int main(void) {
     for (unsigned lag=35;lag<=60;lag+=25) {
         injecting=false; reset_after=0; worker=(NavReplayWorker){0}; init(&live); init(&reference);
@@ -142,6 +190,7 @@ int main(void) {
     CHECK(nav_async_advance(&shared,&worker,8)==ESKF_STALE);
     CHECK(memcmp(&saved,&live.filter.x,sizeof saved)==0 && !live.replay_active);
     quarantine_replay();
+    gnss_ordering_expiry();
     puts("Preemptible replay matches immediate fusion; physical pressure quarantine survives rewind and commit");
     return 0;
 }

@@ -1,14 +1,20 @@
 #include "devices.h"
 #include "spi_registers.h"
 #include "onboard.h"
+enum { CONVERSION_TIMEOUT_MS = 100 };
 static const SpiChip chip = {&hspi2, CS_MMC5983_GPIO_Port, CS_MMC5983_Pin};
 static uint32_t started;
 static unsigned samples;
 static bool temperature;
 static bool trigger(bool temp) {
+    uint32_t now = HAL_GetTick();
+    if (!spi_write(chip, 0x09, (uint8_t)(0x20 | (temp ? 2 : 1)))) return false;
     temperature = temp;
-    started = HAL_GetTick();
-    return spi_write(chip, 0x09, (uint8_t)(0x20 | (temp ? 2 : 1)));
+    started = now;
+    return true;
+}
+static bool conversion_expired(void) {
+    return HAL_GetTick() - started >= CONVERSION_TIMEOUT_MS;
 }
 bool mmc_start(void) {
     uint8_t id;
@@ -25,18 +31,23 @@ bool mmc_poll(SensorReadMode mode) {
         return false;
     }
     if (!(status & (temperature ? 2 : 1))) {
-        return HAL_GetTick() - started < 100;
+        return !conversion_expired();
+    }
+    /* Ready stays set after completion. A new command clears it and starts
+       a fresh conversion of the same kind without publishing the old value. */
+    if (conversion_expired()) {
+        return trigger(temperature);
+    }
+    if (!spi_read(chip, temperature ? 0x87 : 0x80, data, temperature ? 1 : sizeof data)) {
+        return false;
+    }
+    if (conversion_expired()) {
+        return trigger(temperature);
     }
     Record r = {.kind = temperature ? MAG_TEMP : MAGNETIC};
     if (temperature) {
-        if (!spi_read(chip, 0x87, data, 1)) {
-            return false;
-        }
         r.value[0] = data[0];
     } else {
-        if (!spi_read(chip, 0x80, data, sizeof data)) {
-            return false;
-        }
         for (unsigned i = 0; i < 3; i++) {
             r.value[i] =
                 (data[2 * i] << 10) | (data[2 * i + 1] << 2) | ((data[6] >> (6 - 2 * i)) & 3);

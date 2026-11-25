@@ -107,14 +107,33 @@ class Reconstruction(unittest.TestCase):
             return {**row, "measurements": "pvt_hex=" + raw.hex()}
 
         diagnostics = Counter()
-        rows = [dated(0, 0), dated(saturday_ms - 100, -100), dated(saturday_ms - 50, 4 * day_ms),
+        rows = [dated(0, 0), self.sample(100, day_ms + 18100),
+                dated(saturday_ms - 100, -100), dated(saturday_ms - 50, 4 * day_ms),
                 dated(saturday_ms, saturday_ms), dated(saturday_ms + 100, saturday_ms + 100)]
         output = list(postflight.reconstruct(rows, diagnostics=diagnostics))
-        self.assertEqual([int(row["uptime_ms"]) for row in output], [0, saturday_ms, saturday_ms + 100])
-        self.assertEqual([row["gnss_segment"] for row in output], [0, 1, 1])
-        self.assertNotIn("acceleration_east_m_s2", output[1])
-        self.assertIn("acceleration_east_m_s2", output[2])
+        self.assertEqual([int(row["uptime_ms"]) for row in output], [0, 100, saturday_ms, saturday_ms + 100])
+        self.assertEqual([row["gnss_segment"] for row in output], [0, 0, 1, 1])
+        self.assertNotIn("acceleration_east_m_s2", output[2])
+        self.assertIn("acceleration_east_m_s2", output[3])
         self.assertEqual(diagnostics["rejected_epochs"], 2)
+
+    def test_undated_fix_keeps_calendar_evidence_for_replay_rejection(self):
+        def dated(ms, tow, day, velocity=1000):
+            row = self.sample(ms, tow, velocity=velocity)
+            raw = bytearray.fromhex(row["measurements"].split("=")[1])
+            struct.pack_into("<HBB", raw, 4, 2026, 11, day)
+            raw[11] = 1
+            return {**row, "measurements": "pvt_hex=" + raw.hex()}
+
+        monday_tow = 86400000 + 18000
+        rows = [dated(0, monday_tow, 23), self.sample(100, monday_tow + 100),
+                dated(200, monday_tow + 200, 16, velocity=30000), dated(300, monday_tow + 300, 23)]
+        diagnostics = Counter()
+        output = list(postflight.reconstruct(rows, diagnostics=diagnostics))
+        self.assertEqual([int(row["uptime_ms"]) for row in output], [0, 100, 300])
+        self.assertEqual([row["gnss_segment"] for row in output], [0, 0, 1])
+        self.assertNotIn("acceleration_east_m_s2", output[-1])
+        self.assertEqual(diagnostics["rejected_epochs"], 1)
 
     def test_receiver_payload_wins_and_invalid_conflicts_are_counted(self):
         good, bad = self.sample(0, 1000), self.sample(1000, 2000, valid=False)
@@ -230,9 +249,12 @@ class Reconstruction(unittest.TestCase):
             source = Path(tmp) / "card.csv"
             destination = Path(tmp) / "output.csv"
             bad_sequence = {**rows[1], "sequence": "bad"}
+            nondecimal_sequence = {**rows[1], "sequence": "1_01"}
             bad_time = {**rows[1], "uptime_ms": ""}
+            nondecimal_time = {**rows[1], "uptime_ms": "+100"}
             for damaged in (prefix, prefix + ",", lines[1] + ",unexpected",
-                            ",".join(bad_sequence.values()), ",".join(bad_time.values())):
+                            ",".join(bad_sequence.values()), ",".join(bad_time.values()),
+                            ",".join(nondecimal_sequence.values()), ",".join(nondecimal_time.values())):
                 with self.subTest(damaged=damaged):
                     source.write_text("\n".join([header, lines[0], damaged, lines[2], ""]))
                     result = list(postflight.reconstruct(postflight.read_segments([source])))
@@ -263,6 +285,40 @@ class Reconstruction(unittest.TestCase):
         self.assertAlmostEqual(out[-1]["course_deg"], 37.12)
         self.assertAlmostEqual(out[-1]["course_accuracy_deg"], 2.0)
         self.assertAlmostEqual(out[-1]["pdop"], 1.11)
+
+    def test_exports_keep_valid_measurements_when_optional_metadata_is_malformed(self):
+        def pressure(ms):
+            return {**self.sample(ms, 0), "record": "ms5611", "measurements": "pressure_pa=100000"}
+
+        def write_log(path, rows):
+            with path.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=postflight.INPUT_COLUMNS)
+                writer.writeheader()
+                writer.writerows(rows)
+
+        rows = [self.sample(0, 100), {**pressure(40), "utc_ms": "1795broken", "phase": "c0ast"},
+                {**self.sample(100, 200), "utc_ms": "1795broken"},
+                {**self.sample(200, 300), "phase": "c0ast"},
+                {**pressure(240), "utc_ms": "1795132800240", "phase": "coast"},
+                self.sample(300, 400)]
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "card.csv"
+            write_log(source, rows)
+            for options, expected in (([], [("", "calibration"), ("", "calibration"),
+                                              ("", "unknown"), ("", "calibration")]),
+                                      (["--pressure-only"], [("", "unknown"), ("1795132800240", "coast")])):
+                with self.subTest(options=options):
+                    export = Path(tmp) / ("pressure.csv" if options else "estimates.csv")
+                    subprocess.run([sys.executable, "-B", postflight.__file__, str(source), "-o", str(export),
+                                    *options], capture_output=True, check=True)
+                    with export.open(newline="") as stream:
+                        output = list(csv.DictReader(stream))
+                    self.assertEqual([(row["utc_ms"], row["phase"]) for row in output], expected)
+
+            conflicting = Path(tmp) / "conflicting.csv"
+            write_log(conflicting, [{**rows[2], "utc_ms": "still-broken"}])
+            with self.assertRaisesRegex(ValueError, "Sequence overlap differs"):
+                list(postflight.read_segments([source, conflicting]))
 
     def test_pressure_only_without_valid_gnss(self):
         def pressure(ms, data):

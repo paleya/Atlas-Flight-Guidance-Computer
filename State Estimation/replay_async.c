@@ -50,7 +50,10 @@ EskfResult nav_async_begin(const NavShared *s,NavReplayWorker *w,uint32_t genera
     EskfResult r=eskf_gnss(&w->filter,p,v,variance);
     s->lock();
     if (w->generation!=*s->generation) { s->unlock(); return ESKF_STALE; }
-    if (r==ESKF_OK || r==ESKF_REJECTED) { n->have_gnss=true; n->last_gnss_us=us; }
+    /* Live prediction may have retired the matched slot during the update. */
+    if ((r==ESKF_OK || r==ESKF_REJECTED) && n->tick-w->start_tick<NAV_HISTORY) {
+        n->have_gnss=true; n->last_gnss_us=us; n->last_gnss_tick=w->start_tick;
+    }
     if (r==ESKF_OK) {
         save(&w->corrected[best],&w->filter); w->active=true; n->replay_active=true;
     }

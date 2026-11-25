@@ -29,7 +29,7 @@ typedef struct {
     /* Transactional replay: live history stays usable until catch-up succeeds. */
     NavEstimate corrected[NAV_HISTORY];
     unsigned head, count, replay_start, replay_cursor;
-    uint32_t tick, replay_tick, replay_start_tick, last_gnss_us;
+    uint32_t tick, replay_tick, replay_start_tick, last_gnss_us, last_gnss_tick;
     bool replay_active, have_gnss;
 } Navigation;
 

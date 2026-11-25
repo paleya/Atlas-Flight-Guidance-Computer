@@ -38,6 +38,9 @@ EskfResult nav_predict(Navigation *n, uint32_t us, const EskfImu *input) {
     *slot=(NavSlot){.imu=imu,.time_us=us,.tick=++n->tick};
     save(&slot->estimate,&n->filter);
     if (n->count<NAV_HISTORY) n->count++;
+    /* After the matched slot ages out, the retained time window itself
+     * excludes this GNSS epoch and any older epoch. */
+    if (n->have_gnss && n->tick-n->last_gnss_tick>=NAV_HISTORY) n->have_gnss=false;
     return ESKF_OK;
 }
 static EskfResult observation(Navigation *n, const NavObservation *o) {
@@ -88,7 +91,7 @@ EskfResult nav_gnss_begin(Navigation *n, uint32_t us, const float p[3], const fl
     restore(&n->replay,&n->history[best].estimate);
     EskfResult result=eskf_gnss(&n->replay,p,v,variance);
     if (result!=ESKF_OK && result!=ESKF_REJECTED) return result;
-    n->have_gnss=true; n->last_gnss_us=us;
+    n->have_gnss=true; n->last_gnss_us=us; n->last_gnss_tick=n->history[best].tick;
     if (result==ESKF_REJECTED) return result;
     n->replay_start=n->replay_cursor=best;
     n->replay_tick=n->history[best].tick;

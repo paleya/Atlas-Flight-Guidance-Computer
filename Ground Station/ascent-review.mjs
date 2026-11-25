@@ -5,6 +5,11 @@ export class AscentReview {
   constructor() {
     this.fixes = [];
     this.end = null;
+    this.damaged = false;
+  }
+  reject(line) {
+    const [, , , phase, kind] = line.trimEnd().split(',', 5);
+    if (phase === 'ascent' && ['gnss', 'nav_track'].includes(kind)) this.damaged = true;
   }
   add(row) {
     if (['apogee', 'descent', 'landed', 'recovered'].includes(row.phase))
@@ -16,7 +21,7 @@ export class AscentReview {
       up: position(row) && Number.isFinite(up) ? up : null, error});
   }
   finish() {
-    if (this.end === null || this.fixes.length < 7) return null;
+    if (this.damaged || this.end === null || this.fixes.length < 7) return null;
     const rows = this.fixes.sort((a, b) => a.ms - b.ms || a.seq - b.seq);
     const points = [];
     for (const row of rows) {

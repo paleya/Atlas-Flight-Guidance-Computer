@@ -152,9 +152,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME recorder_capture_archive COMMAND recorder_capture_tests)
     # The vendor CMSIS headers used by this host test support GCC and Clang.
     if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
-        add_executable(usb_vbus_tests Tests/test_usb_vbus.c Core/Board/USB_DEVICE/App/usb_device.c)
+        add_executable(usb_vbus_tests Tests/test_usb_vbus.c Core/Board/USB_DEVICE/App/usb_device.c
+            Core/Board/USB_DEVICE/App/usbd_cdc_if.c)
         target_compile_definitions(usb_vbus_tests PRIVATE STM32H743xx USE_HAL_DRIVER)
-        target_include_directories(usb_vbus_tests SYSTEM PRIVATE Core/Board/Core/Inc
+        target_include_directories(usb_vbus_tests SYSTEM PRIVATE Interface Core/Board/Core/Inc
             Core/Board/USB_DEVICE/App Core/Board/USB_DEVICE/Target Core/Board/Drivers/CMSIS/Include
             Core/Board/Drivers/CMSIS/Device/ST/STM32H7xx/Include Core/Board/Drivers/STM32H7xx_HAL_Driver/Inc
             Core/Board/Middlewares/ST/STM32_USB_Device_Library/Core/Inc
@@ -185,6 +186,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME camera_direct_uart COMMAND recorder_link_tests direct)
     add_test(NAME recorder_outage_telemetry COMMAND recorder_link_tests outage)
     add_test(NAME camera_toggle_uart COMMAND recorder_link_tests toggle)
+    add_test(NAME camera_direct_tx_timeout COMMAND recorder_link_tests direct-tx-timeout)
+    add_test(NAME camera_toggle_tx_timeout COMMAND recorder_link_tests toggle-tx-timeout)
     add_test(NAME link_receive_boundaries COMMAND ground_link_tests receive-boundaries)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -193,6 +196,13 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME postflight_replay COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_replay.py")
         add_test(NAME ground_dashboard_launcher COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_ground_launcher.py")
         add_test(NAME startup_kit_publication COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_startup_kit.py")
+        if(WIN32)
+            find_program(ATLAS_POWERSHELL NAMES pwsh powershell)
+            if(ATLAS_POWERSHELL)
+                add_test(NAME flash_offline_contract COMMAND "${ATLAS_POWERSHELL}" -NoProfile -NonInteractive -File
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_flash.ps1" -Python "${Python3_EXECUTABLE}")
+            endif()
+        endif()
     endif()
     find_program(ATLAS_NODE node)
     if(ATLAS_NODE)

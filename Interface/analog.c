@@ -95,7 +95,8 @@ void acquire_adc(void) {
     raw.value[10] = internal(ADC_CHANNEL_VREFINT);
     raw.value[11] = internal(ADC_CHANNEL_TEMPSENSOR);
     publish(&raw);
-    if (raw.value[10] <= 0 || raw.value[11] < 0) calibrated = false;
+    bool internal_valid = raw.value[10] > 0 && raw.value[11] >= 0;
+    if (!internal_valid) calibrated = false;
     int32_t ref =
         raw.value[10] > 0 ? (3300L * *VREFINT_CAL_ADDR + raw.value[10] / 2) / raw.value[10] : -1;
     Record rail = {.kind = RAILS};
@@ -126,5 +127,5 @@ void acquire_adc(void) {
     pyro_sense(start,&continuity_window);
     taskEXIT_CRITICAL();
     publish(&continuity);
-    set_device_status(DEV_ADC, rail.value[0] < 0 ? 3 : 0);
+    set_device_status(DEV_ADC, internal_valid && rail.value[0] >= 0 ? 0 : 3);
 }
