@@ -51,8 +51,10 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${board}/STM32H7
 string(REGEX REPLACE [=[-T "[^"]*STM32H743XX_FLASH.ld"]=] "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 string(REPLACE "--specs=nano.specs" "--specs=nosys.specs" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
 target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "-T${link_script}" "-Wl,--print-memory-usage")
-add_custom_command(TARGET ${CMAKE_PROJECT_NAME} POST_BUILD
-    COMMAND ${CMAKE_OBJCOPY} -O binary "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>"
-        "${CMAKE_CURRENT_BINARY_DIR}/atlas-${ATLAS_ROLE}.bin"
-    COMMAND ${CMAKE_OBJCOPY} -O ihex "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>"
-        "${CMAKE_CURRENT_BINARY_DIR}/atlas-${ATLAS_ROLE}.hex" VERBATIM)
+set(binary_image "${CMAKE_CURRENT_BINARY_DIR}/atlas-${ATLAS_ROLE}.bin")
+set(hex_image "${CMAKE_CURRENT_BINARY_DIR}/atlas-${ATLAS_ROLE}.hex")
+add_custom_command(OUTPUT "${binary_image}" "${hex_image}"
+    COMMAND ${CMAKE_OBJCOPY} -O binary "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>" "${binary_image}"
+    COMMAND ${CMAKE_OBJCOPY} -O ihex "$<TARGET_FILE:${CMAKE_PROJECT_NAME}>" "${hex_image}"
+    DEPENDS ${CMAKE_PROJECT_NAME} VERBATIM)
+add_custom_target(atlas_images ALL DEPENDS "${binary_image}" "${hex_image}")

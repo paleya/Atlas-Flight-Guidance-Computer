@@ -25,6 +25,7 @@ const realInterval=globalThis.setInterval;
 globalThis.setInterval=fn=>{refresh=fn;return 0};
 let incoming,transmitted,closed=false;
 let holdWrites=false, releaseWrite=null, writeCalls=0, abortedWrites=0;
+let waitForClose = null;
 const serialPort={
   async open(){
     this.readable=new ReadableStream({start(control){incoming=control}});
@@ -37,7 +38,10 @@ const serialPort={
       abort(){abortedWrites++}
     });
   },
-  async close(){closed=true}
+  async close(){
+    if (waitForClose) await waitForClose();
+    closed = true;
+  }
 };
 Object.defineProperty(globalThis,"navigator",{configurable:true,value:{serial:{requestPort:async()=>serialPort}}});
 byId("series").value="relative";
@@ -417,3 +421,40 @@ releaseWrite(); holdWrites=false;
 await new Promise(resolve=>setTimeout(resolve,10));
 assert.ok(closed && abortedWrites);
 console.log('Stalled USB output is bounded, times out and disables commands before teardown.');
+
+await byId('connect').onclick();
+let reportCloseStarted, finishClose;
+const closeStarted = new Promise(resolve => { reportCloseStarted = resolve; });
+const closeGate = new Promise(resolve => { finishClose = resolve; });
+waitForClose = () => { reportCloseStarted(); return closeGate; };
+const disconnect = byId('connect').onclick();
+await closeStarted;
+const superseded = openCsv('superseded.csv', csvHeader + beforeDamage);
+const replay = openCsv('after-disconnect.csv', csvHeader + beforeDamage + afterDamage);
+await new Promise(resolve => setImmediate(resolve));
+finishClose();
+await Promise.all([disconnect, superseded, replay]);
+waitForClose = null;
+assert.equal(byId('mode').textContent, 'CSV replay');
+assert.equal(byId('source').textContent, 'after-disconnect.csv');
+assert.equal(byId('records').textContent, '2 records');
+
+const chartMarkers = {history: 0, track: 0};
+for (const id of Object.keys(chartMarkers)) {
+  const canvas = byId(id);
+  canvas.clientWidth = 400;
+  canvas.clientHeight = 300;
+  canvas.getContext = () => ({
+    scale() {}, fillRect() {}, fillText() {}, beginPath() {}, moveTo() {},
+    lineTo() {}, stroke() {}, fill() {}, arc() { chartMarkers[id]++; }
+  });
+}
+byId('series').value = 'msl';
+await byId('connect').onclick();
+await receive('D1,20,1500,,on-pad,health,log_drops=0');
+assert.deepEqual(chartMarkers, {history: 0, track: 0});
+await receive('D1,19,1400,,on-pad,location,fix=3 ok=1 sv=8 lat_e7=10000000 lon_e7=20000000 msl_mm=24000');
+assert.equal(byId('coords').textContent, '1.00000, 2.00000');
+assert.deepEqual(chartMarkers, {history: 1, track: 1});
+await byId('connect').onclick();
+console.log('CSV replay survives USB teardown and live charts include interleaved measurements.');

@@ -41,6 +41,10 @@ class PadNedReplay:
         self.pending_pressure = None
 
     def record_pressure(self, ms, phase, pressure_pa, temperature_centi_c):
+        """Queue a pressure observation, or clear it when pressure is excluded."""
+        if pressure_pa is None:
+            self.pending_pressure = None
+            return
         if self.reference_pa is None:
             if phase != "on-pad":
                 return

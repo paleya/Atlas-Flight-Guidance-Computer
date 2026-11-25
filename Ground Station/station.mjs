@@ -7,6 +7,7 @@ import {atOrAfter, chartValue, estimateHeader, frame, header, parseEstimate, par
 const $ = id => document.getElementById(id);
 let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
 let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
+let closingPort = null;
 let recovered = false, lastDraw = '', bridge = null;
 let writing = null;
 let hilOwned = 0, hilStartedAt = 0, hilSeen = false, hilLastPing = 0, hilReportAt = null;
@@ -466,9 +467,15 @@ function render(force = false) {
     body.replaceChildren(fragment);
   } else
     body.innerHTML = '<tr><td colspan="3" class="empty">Waiting for measurements</td></tr>';
+  const series = $('series').value;
+  // A late observation can update either chart without advancing recorder uptime.
+  const liveChart = live ? snap : null;
+  const liveReading = series === 'estimated' ? liveChart?.latest.estimated_motion :
+      series === 'relative' ? liveChart?.latest.ms5611 : liveChart?.latest.gnss;
   const key = [
     mode, session.generation, session.samples.length, session.last?.seq, $('scrub').value,
-    $('series').value
+    series, liveReading?.seq, liveChart?.latest.gnss?.seq, liveChart?.gnssSegment,
+    liveChart?.chartSegments[series], liveChart?.chartSegments.track
   ].join('/');
   if (force || key !== lastDraw) {
     let points = session.samples, end = Number($('scrub').value);
@@ -476,7 +483,7 @@ function render(force = false) {
       points = snap ? [...points, snap] : points;
       end = points.length - 1;
     }
-    drawCharts(points, end, $('series').value, $('history'), $('track'));
+    drawCharts(points, end, series, $('history'), $('track'));
     lastDraw = key;
   }
 }
@@ -528,9 +535,12 @@ function handleLine(line) {
     }
   }
 }
-async function closePort() {
-  if (disconnecting)
-    return;
+function closePort() {
+  if (!closingPort)
+    closingPort = tearDownPort().finally(() => { closingPort = null; });
+  return closingPort;
+}
+async function tearDownPort() {
   disconnecting = true;
   hilOwned = 0;
   const closing = port;
@@ -645,9 +655,11 @@ $('file').onchange = async e => {
   e.target.value = '';
   if (!file)
     return;
+  const token = ++loadToken;
   if (port)
     await closePort();
-  const token = ++loadToken;
+  if (token !== loadToken)
+    return;
   resetSession();
   mode = 'loading';
   const loaded = new Session();

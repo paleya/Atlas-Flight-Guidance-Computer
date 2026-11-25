@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("firmware", ROOT / "Tools/firmware.py")
@@ -71,6 +72,56 @@ class PackageTests(unittest.TestCase):
         paths[1].write_bytes(paths[1].read_bytes().replace(b"\x00\xbf",b"\x01\xbf",1))
         with self.assertRaisesRegex(ValueError, "ELF and binary"):
             fw.inspect(*paths, "flight")
+
+    def test_hex_must_write_zero_valued_vector_bytes(self):
+        elf, binary, hexfile = fixture(self.root)
+        blob = binary.read_bytes()
+        hexfile.write_text(record(0, 4, b"\x08\x00") + record(0, 0, blob[:1])
+                           + record(2, 0, blob[2:5]) + record(7, 0, blob[7:]) + record(0, 1, b""))
+        with self.assertRaisesRegex(ValueError, "HEX omits bytes"):
+            fw.inspect(elf, binary, hexfile, "flight")
+
+    def test_failed_rebuild_preserves_previous_package(self):
+        fixture(self.root)
+        destination = self.root / "deploy"
+        manifest = fw.package("flight", self.root, destination)
+        keep = destination / "commissioning.txt"
+        keep.write_text("existing package notes")
+        original = {path.name: path.read_bytes() for path in destination.iterdir()}
+        fixture(self.root, sp=0x24070000)
+        copyfile, replace = fw.shutil.copyfile, Path.replace
+
+        def interrupted_copy(src, dst):
+            if src.parent == self.root and src.suffix == ".bin":
+                raise OSError("simulated build input copy failure")
+            return copyfile(src, dst)
+
+        def interrupted_publish(src, dst):
+            if dst.parent == destination and src.suffix == ".bin":
+                raise OSError("simulated publication failure")
+            return replace(src, dst)
+
+        for failure in (patch.object(fw.shutil, "copyfile", interrupted_copy),
+                        patch.object(Path, "replace", interrupted_publish)):
+            with failure, self.assertRaisesRegex(OSError, "simulated"):
+                fw.package("flight", self.root, destination)
+            self.assertEqual({path.name: path.read_bytes() for path in destination.iterdir()}, original)
+            self.assertEqual(fw.verify(manifest, "flight")["initial_stack"], "0x24080000")
+
+        def interrupted_after_replace(src, dst):
+            result = replace(src, dst)
+            if dst.parent == destination and src.suffix == ".bin" and "-previous-" not in src.parent.name:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(Path, "replace", interrupted_after_replace), self.assertRaises(KeyboardInterrupt):
+            fw.package("flight", self.root, destination)
+        self.assertEqual({path.name: path.read_bytes() for path in destination.iterdir()}, original)
+        self.assertEqual(fw.verify(manifest, "flight")["initial_stack"], "0x24080000")
+
+        fw.package("flight", self.root, destination)
+        self.assertEqual(fw.verify(manifest, "flight")["initial_stack"], "0x24070000")
+        self.assertEqual(keep.read_bytes(), original[keep.name])
 
     def test_manifest_paths_cannot_escape_package(self):
         fixture(self.root)

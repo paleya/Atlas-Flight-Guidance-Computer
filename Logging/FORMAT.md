@@ -273,9 +273,13 @@ The dashboard also displays chip-frame angular velocity from the LSM6 gyro. It a
 
 The offline tool reads full aircraft logs. Its reference origin is the first valid geodetic 3D fix, using WGS 84 ellipsoidal heights. GNSS-reported N/E/D velocity is rotated into the same fixed East–North–Up frame. Acceleration is the finite difference between valid velocity epochs. Invalid fixes and long gaps break the derivative interval. Spherical columns express each vector's magnitude, azimuth clockwise from north, and elevation above the horizontal plane. Undefined angles and unavailable derivatives are empty.
 
+For gaps of half a GPS week or more, the exporter can use the receiver calendar and recorder uptime to distinguish a forward epoch from a replayed packet.
+
 Full NAV-PVT records expose receiver time, horizontal and vertical accuracy, two-dimensional ground speed, course over ground, course accuracy and position DOP in the dashboard. Those details carry the age of their own sample. The estimates CSV additionally includes receiver fix type, satellite count and GPS time of week. The receiver calendar and accepted laptop UTC are independent clock sources. [u-blox M9 NAV-PVT field definitions](https://content.u-blox.com/sites/default/files/u-blox-M9-SPG-4.04_InterfaceDescription_UBX-21022436.pdf)
 
 The vertical filter tracks MSL height and upward speed. It uses reported GNSS accuracy with lower variance bounds and a pressure-height measurement referenced to an overlapping GNSS fix. The pressure noise assumption is 3 m. The filter restarts after a gap. These are descriptive post-flight estimates, with explicit measurement assumptions and no actuator interface.
+
+The default MSL filter and optional pad-relative filter exclude pressure marked `pressure_trusted=0`, including when establishing their pressure references. Older logs without a trust flag use the recorded pressure. The pressure-only export retains recorded samples for diagnosis.
 
 ### Pressure history without GNSS
 

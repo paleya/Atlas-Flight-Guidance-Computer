@@ -484,6 +484,55 @@ static void ground_link(void) {
     feed(PORT_USB,"C1,413,PING"); poll(3620);
     CHECK(!strcmp(cable[PORT_RADIO].output,"C1,413,PING"));
 }
+static void receive_boundaries(void) {
+    const char *row = "D1,16,100,,calibration,health,log_drops=0";
+    const struct {
+        uint32_t first_byte, last_byte, first_poll, last_poll;
+        bool accepted;
+    } timing[] = {
+        {100, 375, 400, 401, false},
+        {600, 601, 700, 1001, true},
+        {UINT32_MAX - 20, 10, 20, 21, true},
+    };
+    Cable *radio = &cable[PORT_RADIO];
+    unsigned expected_rows = 0;
+    for (unsigned i = 0; i < sizeof timing / sizeof timing[0]; i++) {
+        feed(PORT_RADIO, row);
+        size_t length = radio->length;
+        radio->length = 10;
+        radio->aged = true;
+        radio->received_at = timing[i].first_byte;
+        poll(timing[i].first_poll);
+        CHECK(mirrored == expected_rows);
+        radio->length = length;
+        radio->received_at = timing[i].last_byte;
+        poll(timing[i].last_poll);
+        expected_rows += timing[i].accepted;
+        CHECK(mirrored == expected_rows);
+    }
+
+    /* A truncated modem prefix can end before its length or before its payload. */
+    for (unsigned prefix = 1; prefix <= 2; prefix++) {
+        feed(PORT_RADIO, row);
+        memmove(radio->input + prefix, radio->input, radio->length);
+        radio->input[0] = (char)0xfe;
+        radio->length += prefix;
+        if (prefix == 2) {
+            radio->input[1] = 9;
+            size_t length = radio->length;
+            radio->length = prefix;
+            radio->aged = true;
+            radio->received_at = 100;
+            poll(400);
+            CHECK(mirrored == expected_rows);
+            radio->length = length;
+            radio->received_at = 300;
+        }
+        poll(prefix == 1 ? 25 : 401);
+        expected_rows++;
+        CHECK(mirrored == expected_rows && !strcmp(mirror_row, row + 3));
+    }
+}
 static void outage_telemetry(void) {
     const Phase phases[] = {ON_PAD, BOOST, COAST, DESCENT};
     tick = 1000;
@@ -521,6 +570,7 @@ static void outage_telemetry(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "outage")) { outage_telemetry(); return 0; }
+    if (argc == 2 && !strcmp(argv[1], "receive-boundaries")) { receive_boundaries(); return 0; }
     if (argc == 2) camera_link(!strcmp(argv[1], "toggle"));
     else if (ATLAS_GROUND) ground_link();
     else recorder_link();

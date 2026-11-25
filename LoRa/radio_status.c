@@ -14,11 +14,11 @@ bool modem_byte(ModemStatusReader *r, uint8_t b, bool *ready, int32_t fields[7])
     p[r->used++] = b;
     bool v2 = p[0] == 0xfd;
     if (r->used == 2) {
-        /* Only RADIO_STATUS is accepted. Reject impossible lengths now so a
-         * corrupted modem header cannot swallow the next transparent frame. */
+        /* An ASCII frame can follow a truncated modem prefix. Pass its start
+         * byte to the transparent parser when it cannot be a modem length. */
         if (!p[1] || p[1] > 9 || (!v2 && p[1] != 9)) {
             r->used = 0;
-            return true;
+            return b != '@';
         }
         r->total = p[1] + (v2 ? 12u : 8u);
     }

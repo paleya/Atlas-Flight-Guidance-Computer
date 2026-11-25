@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import zipfile
 
-from firmware import verify
+from firmware import read_verified_package
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,11 +24,12 @@ def write_kit(destination, contents):
 def main():
     files = [ROOT / "Flash.ps1", ROOT / "Tools/firmware.py", ROOT / "Docs/System-Audit.md",
              ROOT / "Docs/Apogee-Pressure-Review.md", ROOT / "Docs/Resilience-Audit.md"]
+    deployment = []
     for role in ("flight", "ground"):
         manifest = ROOT / "build/deploy" / role / "manifest.json"
-        info = verify(manifest, role)
-        files.append(manifest)
-        files.extend(manifest.parent / entry["name"] for entry in info["files"].values())
+        _, verified = read_verified_package(manifest, role)
+        deployment.extend(((manifest.parent / name).relative_to(ROOT).as_posix(), data)
+                          for name, data in verified.items())
     for stem in ("Flight-Computer-Startup", "Ground-Station-Startup"):
         files.extend((ROOT / "Docs" / f"{stem}.md", ROOT / "output/pdf" / f"{stem}.pdf"))
     for name in ("Start.cmd", "serve.py", "index.html", "station.css", "station.mjs", "protocol.mjs",
@@ -88,7 +89,7 @@ Flight and HIL share the approved mirrored CFD model for negative commands.
 Autonomous roll remains neutral pending measured servo directions.
 Manual servo/deployment functions are real outputs, subject to firmware gating.
 """
-    write_kit(destination, [("START-HERE.txt", readme), *contents])
+    write_kit(destination, [("START-HERE.txt", readme), *deployment, *contents])
     print(f"Verified kit: {destination} ({destination.stat().st_size} bytes)")
 
 

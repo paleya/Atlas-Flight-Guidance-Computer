@@ -5,6 +5,7 @@
 #include "onboard.h"
 #include "devices.h"
 #include "atlas_bno085.h"
+#include "task.h"
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@ static uint32_t queued_capture,forwarded_capture;
 static int statuses[DEV_ADC+1];
 static uint32_t sent_at[8];
 static uint8_t incoming[512];
+static uint32_t incoming_capture[512];
 static unsigned read_index,write_index;
 static bool environment;
 static bool sensor_boundary_test;
@@ -38,6 +40,8 @@ void ReadEnvironmentTask(void *);
 void ReadGnssTask(void *);
 
 uint32_t HAL_GetTick(void) { return tick; }
+void taskENTER_CRITICAL(void) {}
+void taskEXIT_CRITICAL(void) {}
 Phase current_phase(void) { return phase; }
 uint32_t setup_generation(void) { return generation; }
 void service_alive(Service s) { CHECK(s==TASK_ENV || s==TASK_GNSS); }
@@ -53,7 +57,7 @@ static const sh2_SensorId_t hub_ids[]={
     SH2_RAW_ACCELEROMETER, SH2_RAW_GYROSCOPE, SH2_RAW_MAGNETOMETER, SH2_ROTATION_VECTOR
 };
 static unsigned pressure_rows[RUN_SECONDS],hub_rows[RUN_SECONDS][4],prom_rows,corrupt_prom_reads;
-static uint32_t pressure_ready,last_pressure,last_hub_report;
+static uint32_t pressure_ready,last_pressure,last_hub_report,conversion_delay;
 static unsigned reports_enabled;
 static uint8_t last_command,conversion;
 
@@ -67,6 +71,7 @@ int HAL_I2C_Master_Transmit(I2C_HandleTypeDef *bus,uint16_t address,uint8_t *dat
     last_command=*data;
     if (*data==0x1e) conversion=0;
     if (*data==0x48 || *data==0x58) {
+        tick+=conversion_delay;
         conversion=*data;
         pressure_ready=tick+10;
     }
@@ -154,7 +159,8 @@ bool serial_gnss_pop(uint8_t *b,uint32_t *us) {
         *b=0; *us=timer.CNT; return true;
     }
     if (read_index==write_index) { read_index=write_index=0; return false; }
-    *b=incoming[read_index++]; *us=capture_test ? queued_capture : tick*1000; return true;
+    *us=capture_test ? incoming_capture[read_index] : tick*1000;
+    *b=incoming[read_index++]; return true;
 }
 void publish(Record *r) {
     if (r->kind==PRESSURE_PROM) {
@@ -194,18 +200,27 @@ static void message(uint8_t cls,uint8_t id,const uint8_t *payload,unsigned n,boo
     p[n+6]=a; p[n+7]=corrupt ? (uint8_t)(b^1) : b;
     write_index+=n+8;
 }
+static void captured_message(uint8_t cls,uint8_t id,const uint8_t *payload,unsigned n,
+                             uint32_t capture_us) {
+    unsigned first=write_index;
+    message(cls,id,payload,n,false);
+    for (unsigned i=first;i<write_index;i++) incoming_capture[i]=capture_us;
+}
 static void captured_fix(uint32_t capture_us) {
     uint8_t pvt[PVT_BYTES]={0}; pvt[20]=3; pvt[21]=1;
     queued_capture=capture_us;
-    message(1,7,pvt,sizeof pvt,false);
+    captured_message(1,7,pvt,sizeof pvt,capture_us);
 }
 static void capture_delay(void) {
     CHECK(fixes==forwarded);
     switch (capture_step++) {
-    case 0:
-        CHECK(gnss_bad==1 && !fixes && statuses[DEV_GNSS]==1);
+    case 0: {
+        CHECK(gnss_bad==1 && !fixes && statuses[DEV_GNSS]==2);
+        const uint8_t config[]={6,0x8a};
+        captured_message(5,1,config,sizeof config,timer.CNT);
         captured_fix(timer.CNT-100000u); /* Inclusive 100 ms boundary. */
         break;
+    }
     case 1:
         CHECK(gnss_bad==1 && fixes==1 && statuses[DEV_GNSS]==0);
         CHECK(forwarded_capture==queued_capture);
@@ -262,10 +277,13 @@ void osDelay(uint32_t ms) {
     const uint8_t config[]={6,0x8a},unrelated[]={6,1};
     if (outage_step) {
         if (outage_step==1) {
+            CHECK(attempts==5 && statuses[DEV_GNSS]==2);
+            message(5,1,config,2,false); /* Acknowledge the new request without sending NAV-PVT. */
+        } else if (outage_step==2) {
             CHECK(statuses[DEV_GNSS]==1);
             tick=last_gnss_packet+1; /* One full HAL timer period without a new packet. */
             timer.CNT=tick*1000;
-        } else if (outage_step==2) {
+        } else if (outage_step==3) {
             CHECK(statuses[DEV_GNSS]==1);
             uint8_t pvt[PVT_BYTES]={0};
             message(1,7,pvt,sizeof pvt,false);
@@ -331,17 +349,17 @@ void osDelay(uint32_t ms) {
     if (tick>=11500) {
         tick=UINT32_MAX-1000;
         timer.CNT=tick*1000;
-        message(5,1,config,2,false); /* Receiver acknowledges setup but sends no NAV-PVT. */
         outage_step=1;
     }
 }
 static void test_capture_age(void) {
-    tick=1000; timer.CNT=tick*1000;
+    tick=4294967u; timer.CNT=tick*1000; /* Timer wraps before the matching ACK. */
     attempts=fixes=forwarded=0;
     read_index=write_index=0;
     capture_test=true;
     const uint8_t config[]={6,0x8a};
-    message(5,1,config,2,false);
+    /* Even a recent ACK predating this request cannot confirm its setup. */
+    captured_message(5,1,config,sizeof config,timer.CNT-1u);
     captured_fix(timer.CNT-100001u);
     if (!setjmp(finished)) { ReadGnssTask(NULL); CHECK(false); }
     CHECK(capture_step==7 && attempts==1);
@@ -369,7 +387,24 @@ static void test_sensor_boundaries(void) {
     silent_hub_streams=0;
     workers=1; CHECK(bno_start()==ATLAS_OK); workers=0;
     tick=1250; CHECK(bno_poll()==ATLAS_OK && reports_enabled==4);
-    puts("Delayed pressure conversion discard, clock wrap and partial hub silence/recovery passed");
+
+    tick=1300;
+    conversion_delay=12; /* Delay before the sensor receives each conversion command. */
+    CHECK(ms_start() && tick==1316);
+    CHECK(ms_poll() && conversion==0x58);
+    tick+=9; CHECK(ms_poll() && conversion==0x58);
+    tick++; CHECK(ms_poll() && conversion==0x48 && tick==1338);
+    CHECK(ms_poll() && conversion==0x48 && !pressure_rows[1]);
+    tick+=10; CHECK(ms_poll() && conversion==0x58 && pressure_rows[1]==1);
+
+    /* If the command could have reached the sensor before a long stall, discard the pair. */
+    conversion_delay=115;
+    CHECK(ms_start());
+    conversion_delay=0;
+    CHECK(ms_poll() && conversion==0x58 && pressure_rows[1]==1);
+    tick+=10; CHECK(ms_poll() && conversion==0x48);
+    tick+=10; CHECK(ms_poll() && pressure_rows[1]==2);
+    puts("Pressure conversion timing, clock wrap and partial hub silence/recovery passed");
 }
 int main(int argc,char **argv) {
     if (argc>1 && !strcmp(argv[1],"boundaries")) { test_sensor_boundaries(); return 0; }

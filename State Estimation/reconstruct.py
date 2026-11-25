@@ -13,6 +13,7 @@ from pathlib import Path
 
 A = 6378137.0
 E2 = 6.6943799901413165e-3
+DAY_MS = 86400000
 WEEK_MS = 604800000
 MAX_RECORD_CHARS = 4096  # Firmware rows are <=640 bytes; leave room for older extensions.
 REPLAY_ACCEL_PSD = 4.0  # White-acceleration spectral density in m²/s³
@@ -166,6 +167,17 @@ class VerticalFilter:
         self.hv -= ph*pv/innovation
         self.vv -= pv*pv/innovation
 
+def coherent_long_epoch_gap(advance, day_delta, elapsed):
+    if day_delta is None or day_delta < 3:
+        return False
+    # Find the GPS week nearest recorder uptime. Allow 0.1% clock drift plus
+    # the normal 3.5 s publication gap, and check the receiver calendar too.
+    weeks = (elapsed - advance + WEEK_MS // 2) // WEEK_MS
+    receiver_elapsed = advance + weeks * WEEK_MS
+    return (receiver_elapsed >= WEEK_MS // 2
+            and abs(elapsed - receiver_elapsed) <= 3500 + elapsed // 1000
+            and abs(day_delta * DAY_MS - receiver_elapsed) < DAY_MS)
+
 def reconstruct(rows, pad=None, diagnostics=None):
     origin = axes = prior = vertical = baro_reference = None
     last_pressure = last_baro_used = None
@@ -178,13 +190,16 @@ def reconstruct(rows, pad=None, diagnostics=None):
             if row["record"] == "ms5611":
                 measurements = fields(row["measurements"])
                 p = measurement_int(measurements, "pressure_pa", 10000, 120000)
-                if p is not None:
-                    last_pressure = ms, p
-                    if diagnostics is not None:
-                        diagnostics["pressure_samples"] += 1
-                    if pad is not None:
-                        temperature = measurement_int(measurements, "temp_centi_c", -4000, 8500)
-                        pad.record_pressure(ms, row["phase"], p, temperature)
+                if p is not None and diagnostics is not None:
+                    diagnostics["pressure_samples"] += 1
+                if measurements.get("pressure_trusted", "1") != "1":
+                    p = None
+                elif p is None:
+                    continue
+                last_pressure = (ms, p) if p is not None else None
+                if pad is not None:
+                    temperature = measurement_int(measurements, "temp_centi_c", -4000, 8500)
+                    pad.record_pressure(ms, row["phase"], p, temperature)
                 continue
             if row["record"] != "gnss":
                 continue
@@ -202,23 +217,22 @@ def reconstruct(rows, pad=None, diagnostics=None):
         day = pvt["epoch_day"]
         day_delta = day - last_epoch_day if day is not None and last_epoch_day is not None else None
         elapsed = ms - last_fix_ms if last_fix_ms is not None else 0
-        new_week = (day_delta is not None and day_delta >= 7 and elapsed >= WEEK_MS
-                    and abs(day_delta * 86400000 - elapsed) < 86400000)
-        if pvt["tow"] == last_tow and not new_week:
+        advance = (pvt["tow"] - last_tow) % WEEK_MS if last_tow is not None else 0
+        long_gap = coherent_long_epoch_gap(advance, day_delta, elapsed)
+        if pvt["tow"] == last_tow and not long_gap:
             if last_epoch_day is None:
                 last_epoch_day = day
             continue
-        if last_tow is not None and not new_week:
-            advance = (pvt["tow"] - last_tow) % WEEK_MS
-            if not 0 < advance < WEEK_MS // 2 or (day_delta is not None and day_delta < 0):
-                # A replayed/backward receiver epoch cannot seed a new filter or
-                # become a fresh trajectory point. Break derivatives across it.
-                if prior is not None:
-                    gnss_segment += 1
-                prior = None
-                if diagnostics is not None:
-                    diagnostics["rejected_epochs"] += 1
-                continue
+        if last_tow is not None and not long_gap and (advance >= WEEK_MS // 2 or
+                                                     (day_delta is not None and day_delta < 0)):
+            # A replayed/backward receiver epoch cannot seed a new filter or
+            # become a fresh trajectory point. Break derivatives across it.
+            if prior is not None:
+                gnss_segment += 1
+            prior = None
+            if diagnostics is not None:
+                diagnostics["rejected_epochs"] += 1
+            continue
         last_tow, last_epoch_day = pvt["tow"], day
         pos = ecef(pvt["lat"], pvt["lon"], pvt["ellipsoid"])
         local = basis(pvt["lat"], pvt["lon"])
@@ -377,14 +391,14 @@ def main():
             if pad is not None and pad.origin is None:
                 raise ValueError("--pad-ned requires a valid 3D GNSS fix labeled on-pad")
             work.seek(0)
-            with args.output.open("x", newline="", encoding="utf-8") as destination:
-                try:
+            destination = args.output.open("x", newline="", encoding="utf-8")
+            try:
+                with destination:
                     shutil.copyfileobj(work, destination)
                     destination.flush()
-                except OSError:
-                    destination.close()
-                    args.output.unlink(missing_ok=True)
-                    raise
+            except (OSError, KeyboardInterrupt):
+                args.output.unlink(missing_ok=True)
+                raise
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
     records = "pressure samples" if args.pressure_only else "valid GNSS epochs"

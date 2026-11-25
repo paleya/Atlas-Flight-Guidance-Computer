@@ -1,5 +1,6 @@
 import csv
 from collections import Counter
+from datetime import date, timedelta
 import io
 import math
 import struct
@@ -8,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "State Estimation"))
@@ -92,6 +93,29 @@ class Reconstruction(unittest.TestCase):
         self.assertEqual([int(r["uptime_ms"]) for r in postflight.reconstruct(
             [dated(0, 20), dated(100, 27), dated(200, 27)])], [0])
 
+    def test_coherent_receiver_gap_longer_than_half_a_week(self):
+        day_ms = 86400000
+        monday = date(2026, 11, 23)
+        saturday_ms = 5 * day_ms
+
+        def dated(ms, receiver_ms):
+            row = self.sample(ms, (day_ms + 18000 + receiver_ms) % postflight.WEEK_MS)
+            raw = bytearray.fromhex(row["measurements"].split("=")[1])
+            day = monday + timedelta(days=receiver_ms // day_ms)
+            struct.pack_into("<HBB", raw, 4, day.year, day.month, day.day)
+            raw[11] = 1
+            return {**row, "measurements": "pvt_hex=" + raw.hex()}
+
+        diagnostics = Counter()
+        rows = [dated(0, 0), dated(saturday_ms - 100, -100), dated(saturday_ms - 50, 4 * day_ms),
+                dated(saturday_ms, saturday_ms), dated(saturday_ms + 100, saturday_ms + 100)]
+        output = list(postflight.reconstruct(rows, diagnostics=diagnostics))
+        self.assertEqual([int(row["uptime_ms"]) for row in output], [0, saturday_ms, saturday_ms + 100])
+        self.assertEqual([row["gnss_segment"] for row in output], [0, 1, 1])
+        self.assertNotIn("acceleration_east_m_s2", output[1])
+        self.assertIn("acceleration_east_m_s2", output[2])
+        self.assertEqual(diagnostics["rejected_epochs"], 2)
+
     def test_receiver_payload_wins_and_invalid_conflicts_are_counted(self):
         good, bad = self.sample(0, 1000), self.sample(1000, 2000, valid=False)
         good["measurements"] += " lat_e7=9876543 sv=1 ok=0"
@@ -149,6 +173,23 @@ class Reconstruction(unittest.TestCase):
         baseline = list(postflight.reconstruct([reference, first, middle, valid, last]))
         self.assertEqual(list(postflight.reconstruct([reference, first, damaged, middle, valid, last])),
                          baseline)
+
+    def test_untrusted_pressure_remains_available_without_biasing_height(self):
+        def pressure(ms, pa, trusted=None):
+            trust_field = f" pressure_trusted={trusted}" if trusted is not None else ""
+            return {**self.sample(ms, 0), "record": "ms5611",
+                    "measurements": f"pressure_pa={pa}{trust_field}"}
+
+        rows = [pressure(0, 90000, 0), self.sample(0, 0),
+                pressure(80, 100000, 1), self.sample(100, 100),
+                pressure(140, 99900, 1), pressure(180, 85000, 0), self.sample(200, 200),
+                pressure(280, 99900), self.sample(300, 300)]
+        output = list(postflight.reconstruct(rows))
+        gnss_only = list(postflight.reconstruct(row for row in rows if row["record"] == "gnss"))
+        self.assertEqual(output[:3], gnss_only[:3])
+        self.assertGreater(output[3]["filtered_msl_m"], gnss_only[3]["filtered_msl_m"])
+        self.assertEqual([row["pressure_pa"] for row in postflight.pressure_history(rows)],
+                         [90000, 100000, 99900, 85000, 99900])
 
     def test_retry_segment_overlap(self):
         def segment(name, rows, tail=""):
@@ -288,6 +329,50 @@ class Reconstruction(unittest.TestCase):
             self.assertIn("not allowed with argument", conflict.stderr)
             self.assertFalse(out.exists())
 
+    def test_output_is_removed_when_close_fails(self):
+        open_path = Path.open
+
+        class FailingOutput:
+            def __init__(self, output, flush_fails):
+                self.output = output
+                self.flush_fails = flush_fails
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+            def write(self, data):
+                return self.output.write(data)
+
+            def flush(self):
+                if self.flush_fails:
+                    raise OSError("injected output flush failure")
+                self.output.flush()
+
+            def close(self):
+                self.output.close()
+                raise OSError("injected output close failure")
+
+        fixture = ROOT / "Tests" / "synthetic-bench.csv"
+        for flush_fails in (False, True):
+            with self.subTest(flush_fails=flush_fails), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "out.csv"
+
+                def open_with_failure(path, mode, *args, **kwargs):
+                    stream = open_path(path, mode, *args, **kwargs)
+                    return FailingOutput(stream, flush_fails) if path == output and mode == "x" else stream
+
+                with patch.object(Path, "open", open_with_failure), patch.object(
+                        sys, "argv", [postflight.__file__, str(fixture), "-o", str(output)]), patch.object(
+                        sys, "stderr", io.StringIO()) as error:
+                    with self.assertRaises(SystemExit) as raised:
+                        postflight.main()
+                    self.assertEqual(raised.exception.code, 2)
+                    self.assertIn("injected output close failure", error.getvalue())
+                self.assertFalse(output.exists())
+
 @unittest.skipIf(np is None, "optional pad-relative replay needs NumPy and SciPy")
 class PadReplay(unittest.TestCase):
     def setUp(self):
@@ -333,6 +418,25 @@ class PadReplay(unittest.TestCase):
         self.assertEqual(spike["pad_baro_accepted"], 0)
         self.assertGreater(spike["pad_baro_nis"], 6.635)
         self.assertNotIn("pad_baro_nis", self.fix(2200, dt=0.1))
+
+    def test_replay_does_not_send_untrusted_pressure_to_pad_filter(self):
+        sample = Reconstruction().sample
+
+        def pad_row(ms):
+            return {**sample(ms, ms, velocity=0), "phase": "on-pad"}
+
+        def pressure(ms, pa, trusted):
+            return {**pad_row(ms), "record": "ms5611",
+                    "measurements": f"pressure_pa={pa} temp_centi_c=2000 pressure_trusted={trusted}"}
+
+        rows = [pressure(0, 90000, 0), pad_row(0),
+                pressure(80, 100000, 1), pad_row(100),
+                pressure(140, 99975, 1), pressure(180, 99980, 0), pad_row(200),
+                pressure(280, 99975, 1), pad_row(300)]
+        output = list(postflight.reconstruct(rows, pad=self.pad))
+        self.assertEqual(self.pad.reference_pa, 100000)
+        self.assertTrue(all("pad_baro_nis" not in row for row in output[:3]))
+        self.assertEqual(output[3]["pad_baro_accepted"], 1)
 
     def test_gnss_spike_leaves_prediction_intact(self):
         self.fix(0)

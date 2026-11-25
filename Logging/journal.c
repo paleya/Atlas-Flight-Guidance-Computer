@@ -45,7 +45,19 @@ JournalOpen journal_open(Journal *j, bool ground) {
             return JOURNAL_IO_ERROR;
         }
         j->next_file++;
-        if (!write_all(&j->file, CSV_HEADER, strlen(CSV_HEADER)) || f_sync(&j->file) != FR_OK) {
+        UINT written = 0;
+        if (f_write(&j->file, CSV_HEADER, sizeof CSV_HEADER - 1, &written) != FR_OK) {
+            return JOURNAL_IO_ERROR;
+        }
+        if (written != sizeof CSV_HEADER - 1) {
+            /* A clean short write means the volume is full. Release the slot
+               just created so retries do not fill the directory with empty files. */
+            if (f_close(&j->file) == FR_OK && f_unlink(path) == FR_OK) {
+                j->next_file--;
+            }
+            return JOURNAL_IO_ERROR;
+        }
+        if (f_sync(&j->file) != FR_OK) {
             return JOURNAL_IO_ERROR;
         }
         j->file_number = j->next_file - 1;

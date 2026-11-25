@@ -252,18 +252,15 @@ static void send_sample(Port p, uint32_t now) {
         break;
     }
 }
-static void receive(Port p, uint32_t now) {
+static void receive(Port p) {
     unsigned i = index_for(p);
     uint8_t b;
     static uint32_t last_modem_byte;
     static uint32_t last_byte[2], drops[2], frame_start[2];
     uint32_t lost = serial_drops(p);
-    if (lost != drops[i] || (input[i].collecting && now - last_byte[i] > 250)) {
+    if (lost != drops[i]) {
         discard_partial(p,i);
         drops[i] = lost;
-    }
-    if (p == PORT_RADIO && now - last_modem_byte > 150) {
-        modem.used = 0;
     }
     uint32_t received_ms;
     for (unsigned n = 0; n < 512 && serial_pop_timed(p, &b, &received_ms); n++) {
@@ -272,12 +269,20 @@ static void receive(Port p, uint32_t now) {
             discard_partial(p,i); drops[i]=lost;
             continue;
         }
-        last_byte[i] = now;
+        /* A scheduler stall can put both sides of a wire gap in the ring or
+         * split a contiguous frame across separate polls. Use arrival times. */
+        if (input[i].collecting && received_ms - last_byte[i] > 250) {
+            discard_partial(p, i);
+        }
+        last_byte[i] = received_ms;
         if (p == PORT_RADIO) {
+            if (modem.used && received_ms - last_modem_byte > 150) {
+                modem.used = 0;
+            }
             int32_t metrics[7];
             bool ready;
             if (modem_byte(&modem, b, &ready, metrics)) {
-                last_modem_byte = now;
+                last_modem_byte = received_ms;
                 if (ready) {
                     Record r = {.kind = RADIO_METRICS};
                     memcpy(r.value, metrics, sizeof metrics);
@@ -323,8 +328,8 @@ void transport_health(Record *r) {
 void link_poll(uint32_t now) {
     static uint32_t last_bridge = 0;
     serial_rearm();
-    receive(PORT_RADIO, now);
-    receive(PORT_USB, now);
+    receive(PORT_RADIO);
+    receive(PORT_USB);
     if (!ATLAS_GROUND) camera_poll(now);
     drain(PORT_RADIO);
     drain(PORT_USB);

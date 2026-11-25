@@ -2,6 +2,8 @@
 #include "serial.h"
 #include "ubx.h"
 #include "onboard.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include <string.h>
 
 volatile uint32_t gnss_bad, pps_overruns;
@@ -16,6 +18,7 @@ void ReadGnssTask(void *argument) {
     (void)argument;
     UbxReader parser = {0};
     uint32_t previous_edge = 0, last_pvt = 0, last_config = 0, old_drops = 0, last_byte = 0;
+    uint32_t config_sent_us = 0;
     bool configured = false, recent_pvt = false, attempted = false, awaiting_ack = false;
     bool configuration_rejected = false;
     uint32_t generation = setup_generation();
@@ -42,7 +45,13 @@ void ReadGnssTask(void *argument) {
         if (!attempted || (now-last_config >= 5000u && (!configured || now-last_pvt > 5000u))) {
             uint8_t cmd[UBX_CONFIG_CAPACITY];
             size_t n = ubx_enable_pvt(cmd);
-            if (serial_write(PORT_GNSS, cmd, n)) {
+            /* Use the UART RX clock and prevent scheduling between queueing
+             * the write and capturing its timestamp. */
+            taskENTER_CRITICAL();
+            bool sent = serial_write(PORT_GNSS, cmd, n);
+            if (sent) config_sent_us = __HAL_TIM_GET_COUNTER(&htim2);
+            taskEXIT_CRITICAL();
+            if (sent) {
                 configured = false;
                 awaiting_ack = true;
                 configuration_rejected = false;
@@ -57,7 +66,9 @@ void ReadGnssTask(void *argument) {
         for (unsigned consumed=0; consumed<256 && serial_gnss_pop(&b,&byte_us); consumed++) {
             last_byte = now;
             bool pvt = ubx_read(&parser, b);
-            if (awaiting_ack && parser.config_ack) {
+            /* A matching ACK already buffered before this write belongs to
+             * an earlier attempt. The attempt interval fits in half a TIM2 wrap. */
+            if (awaiting_ack && parser.config_ack && (int32_t)(byte_us - config_sent_us) > 0) {
                 configured = parser.config_ack > 0;
                 configuration_rejected = !configured;
                 awaiting_ack = false;

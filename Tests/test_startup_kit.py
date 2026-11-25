@@ -5,15 +5,17 @@ from pathlib import Path
 from unittest.mock import patch
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "Tools"))
-from package_startup_kit import write_kit
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "Tools"))
+import package_startup_kit as kit
+from firmware import verify
 
 
 class KitTest(unittest.TestCase):
     def test_publish_only_verified_archive(self):
         with tempfile.TemporaryDirectory() as directory:
             destination = Path(directory) / "kit.zip"
-            write_kit(destination, [("old.txt", "previous release")])
+            kit.write_kit(destination, [("old.txt", "previous release")])
             old = destination.read_bytes()
 
             def interrupted_contents():
@@ -21,18 +23,45 @@ class KitTest(unittest.TestCase):
                 raise OSError("simulated interruption")
 
             with self.assertRaises(OSError):
-                write_kit(destination, interrupted_contents())
+                kit.write_kit(destination, interrupted_contents())
             self.assertEqual(destination.read_bytes(), old)
             with patch.object(zipfile.ZipFile, "testzip", return_value="new.txt"):
                 with self.assertRaisesRegex(ValueError, "CRC"):
-                    write_kit(destination, [("new.txt", "new release")])
+                    kit.write_kit(destination, [("new.txt", "new release")])
             self.assertEqual(destination.read_bytes(), old)
             self.assertEqual(list(destination.parent.iterdir()), [destination])
 
-            write_kit(destination, [("new.txt", "new release")])
+            kit.write_kit(destination, [("new.txt", "new release")])
             with zipfile.ZipFile(destination) as archive:
                 self.assertEqual(archive.namelist(), ["new.txt"])
                 self.assertEqual(archive.read("new.txt"), b"new release")
+
+    def test_archive_contains_the_verified_deployment_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "source"
+            extracted = Path(directory) / "extracted"
+            destination = root / "output/Atlas-Startup-Kit.zip"
+            with zipfile.ZipFile(ROOT / "output/Atlas-Startup-Kit.zip") as archive:
+                archive.extractall(root)
+            snapshot = kit.read_verified_package
+
+            def change_source_after_read(manifest, role):
+                info, files = snapshot(manifest, role)
+                if role == "flight":
+                    name = info["files"]["hex"]["name"]
+                    (manifest.parent / name).write_bytes(files[name][:256])
+                return info, files
+
+            with patch.object(kit, "ROOT", root), patch.object(kit, "read_verified_package", change_source_after_read):
+                kit.main()
+
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                verify(root / "build/deploy/flight/manifest.json", "flight")
+            with zipfile.ZipFile(destination) as archive:
+                self.assertIsNone(archive.testzip())
+                archive.extractall(extracted)
+            for role in ("flight", "ground"):
+                verify(extracted / "build/deploy" / role / "manifest.json", role)
 
 
 if __name__ == "__main__":

@@ -3,11 +3,22 @@
 #include "onboard.h"
 
 #define MS_ADDRESS (0x77u << 1)
+enum { CONVERSION_MS = 10, CONVERSION_LATE_MS = 100 };
 static uint16_t prom[8];
-static uint32_t d2, deadline;
+static uint32_t d2, conversion_started, deadline;
 static bool reading_pressure;
 static bool command(uint8_t command) {
     return HAL_I2C_Master_Transmit(&hi2c1, MS_ADDRESS, &command, 1, 15) == HAL_OK;
+}
+static bool start_conversion(bool pressure) {
+    uint32_t started = HAL_GetTick();
+    if (!command(pressure ? 0x48 : 0x58)) return false;
+    /* The command can reach the sensor anywhere inside the blocking write.
+     * Use both bounds to avoid an early read or a newly timestamped old value. */
+    conversion_started = started;
+    deadline = HAL_GetTick() + CONVERSION_MS;
+    reading_pressure = pressure;
+    return true;
 }
 static bool read_data(uint8_t reg, uint8_t *data, unsigned n) {
     return command(reg) &&
@@ -31,21 +42,17 @@ bool ms_start(void) {
         return false;
     }
     publish(&r);
-    reading_pressure = false;
-    deadline = HAL_GetTick() + 10;
-    return command(0x58);
+    return start_conversion(false);
 }
 bool ms_poll(void) {
     uint32_t now = HAL_GetTick();
-    if ((int32_t)(now - deadline) < 0) {
-        return true;
-    }
     /* A completed ADC conversion does not become new again after this task was
      * blocked. Discard the whole pair and start with a fresh temperature sample. */
-    if (now - deadline > 100u) {
-        reading_pressure = false;
-        deadline = now + 10;
-        return command(0x58);
+    if (now - conversion_started > CONVERSION_MS + CONVERSION_LATE_MS) {
+        return start_conversion(false);
+    }
+    if ((int32_t)(now - deadline) < 0) {
+        return true;
     }
     uint8_t bytes[3];
     if (!read_data(0, bytes, 3)) {
@@ -65,7 +72,5 @@ bool ms_poll(void) {
     } else {
         d2 = raw;
     }
-    reading_pressure = !reading_pressure;
-    deadline = HAL_GetTick() + 10;
-    return command(reading_pressure ? 0x48 : 0x58);
+    return start_conversion(!reading_pressure);
 }

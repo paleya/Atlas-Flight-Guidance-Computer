@@ -125,6 +125,42 @@ static void full_directory(void) {
     journal_detach(&journal);
 }
 
+static void full_data_area(void) {
+    test_card_format();
+    FATFS volume;
+    FIL filler;
+    const char sector[512] = {0};
+    UINT written;
+    CHECK(f_mount(&volume, "0:", 1) == FR_OK);
+    CHECK(f_open(&filler, "0:FILL.BIN", FA_WRITE | FA_CREATE_NEW) == FR_OK);
+    do {
+        CHECK(f_write(&filler, sector, sizeof sector, &written) == FR_OK);
+    } while (written == sizeof sector);
+    CHECK(f_size(&filler) > 0 && f_close(&filler) == FR_OK);
+    CHECK(f_mount(NULL, "0:", 0) == FR_OK);
+
+    Journal journal = {0};
+    char line[100];
+    make_row(line, sizeof line, 1);
+    CHECK(journal_append(&journal, line));
+    for (unsigned retry = 0; retry < 65; retry++) {
+        CHECK(journal_open(&journal, false) == JOURNAL_IO_ERROR);
+        journal_detach(&journal);
+    }
+
+    /* Free data clusters while retaining the directory entry. Retries must
+       not consume all the directory slots the recorder needs to recover. */
+    CHECK(f_mount(&volume, "0:", 1) == FR_OK);
+    CHECK(f_open(&filler, "0:FILL.BIN", FA_WRITE) == FR_OK);
+    CHECK(f_truncate(&filler) == FR_OK && f_close(&filler) == FR_OK);
+    CHECK(f_mount(NULL, "0:", 0) == FR_OK);
+
+    CHECK(journal_open(&journal, false) == JOURNAL_READY && journal.file_number == 0);
+    CHECK(journal_sync(&journal) == JOURNAL_FLUSHED && journal_close(&journal));
+    check_segment("0:A0000000.CSV", 1, 1);
+    journal_detach(&journal);
+}
+
 static void write_failures(void) {
     /* Fail each driver write in turn until one full real FatFs sync succeeds. */
     for (int budget = 0; budget < 100; budget++) {
@@ -263,6 +299,7 @@ int main(int argc, char **argv) {
     size_rollover();
     occupied_names();
     full_directory();
+    full_data_area();
     write_failures();
     interrupted_boots();
     ground_mirror_rows();
