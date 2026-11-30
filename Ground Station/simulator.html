@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Simulator mode · Atlas ground station</title>
+  <link rel="stylesheet" href="simulator.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <span class="wordmark">ATLAS</span>
+      <strong class="mode-name">Simulator mode</strong>
+      <a id="sim-exit" class="exit-button" href="./">Exit simulator</a>
+    </div>
+  </header>
+  <main>
+    <h1>Ground station simulator</h1>
+    <p class="intro">Controls stay on this laptop. Both devices, their readings and servo movements are simulated. Exiting clears this session.</p>
+    <noscript>Enable JavaScript to run the simulator.</noscript>
+    <section class="devices" aria-label="Virtual devices">
+      <div><h2>Virtual ground station</h2><p id="sim-ground-state">Idle</p></div>
+      <div><h2>Virtual flight computer</h2><p id="sim-flight-state">Idle</p></div>
+    </section>
+
+    <section class="panel hil" aria-labelledby="hil-title">
+      <div class="hil-controls">
+        <h2 id="hil-title">Simulated HITL</h2>
+        <p>Run a repeating attitude sample through both virtual devices.</p>
+        <div class="actions">
+          <button type="button" id="sim-hil-start" class="primary" disabled>Start simulated HITL</button>
+          <button type="button" id="sim-hil-stop" disabled>Stop</button>
+        </div>
+        <p id="sim-hil-state" class="session-state" role="status">Idle</p>
+      </div>
+      <div class="trace">
+        <div class="trace-head"><span>Simulated roll</span><strong id="sim-attitude">—</strong></div>
+        <canvas id="sim-trace" width="500" height="96" aria-label="History of simulated roll samples"></canvas>
+        <div class="trace-foot"><span>Samples received</span><strong id="sim-samples">0</strong></div>
+      </div>
+    </section>
+
+    <div class="checks">
+      <section class="panel" aria-labelledby="servo-title">
+        <h2 id="servo-title">Individual servo</h2>
+        <label for="sim-servo">Virtual servo</label>
+        <select id="sim-servo">
+          <option value="A">Servo A</option><option value="B">Servo B</option>
+          <option value="C">Servo C</option><option value="D">Servo D</option>
+        </select>
+        <div class="range-head"><label for="sim-servo-position">Requested position</label>
+          <output id="sim-servo-request" for="sim-servo-position">0%</output></div>
+        <input id="sim-servo-position" type="range" min="-100" max="100" step="1" value="0">
+        <div class="scale" aria-hidden="true"><span>−100%</span><span>0%</span><span>+100%</span></div>
+        <div class="actions"><button type="button" id="sim-servo-apply" class="primary">Apply position</button></div>
+        <p id="sim-servo-result" class="result" role="status">Servo A · centered (0%)</p>
+      </section>
+
+      <section class="panel" aria-labelledby="sensor-title">
+        <h2 id="sensor-title">Individual sensor &amp; calibration</h2>
+        <label for="sim-sensor">Virtual sensor</label>
+        <select id="sim-sensor">
+          <option value="imu">LSM6DSV16B · IMU</option><option value="accel">ADXL375 · accelerometer</option>
+          <option value="mag">MMC5983MA · magnetometer</option><option value="baro">MS5611 · barometer</option>
+          <option value="orientation">BNO085 · orientation sensor</option><option value="gnss">NEO-M9N · GNSS receiver</option>
+          <option value="adc">ADC · analog input</option>
+        </select>
+        <label id="sim-sensor-input-label" for="sim-sensor-input">Virtual angular rate (°/s)</label>
+        <div class="input-row">
+          <input id="sim-sensor-input" type="number" step="any" required autocomplete="off" placeholder="Enter value">
+          <button type="button" id="sim-sensor-apply">Apply input</button>
+          <button type="button" id="sim-sensor-restore" disabled>Restore sample sequence</button>
+        </div>
+        <p id="sim-sensor-source" role="status">Input source · sample sequence</p>
+        <p>Calibration saves a sample from the active input source as this sensor’s reference.</p>
+        <div class="actions">
+          <button type="button" id="sim-sensor-read" class="primary">Read sensor</button>
+          <button type="button" id="sim-calibrate">Calibrate sensor</button>
+        </div>
+        <p id="sim-sensor-result" class="result" role="status">No sample yet</p>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="simulator.mjs"></script>
+</body>
+</html>

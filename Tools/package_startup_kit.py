@@ -1,6 +1,7 @@
 """Bundle validated prebuilt images, uploader, dashboard and startup guides."""
 from pathlib import Path
 
+from build_dashboard import dashboard_files
 from firmware import read_verified_package
 from package_files import write_zip as write_kit
 
@@ -19,9 +20,8 @@ def main():
                           for name, data in verified.items())
     for stem in ("Flight-Computer-Startup", "Ground-Station-Startup", "Firmware-Updates"):
         files.extend((ROOT / "Docs" / f"{stem}.md", ROOT / "output/pdf" / f"{stem}.pdf"))
-    for name in ("Start.cmd", "serve.py", "index.html", "station.css", "station.mjs", "protocol.mjs",
-                 "plots.mjs", "body-axes.mjs", "ascent-review.mjs", "onboard.mjs"):
-        files.append(ROOT / "Ground Station" / name)
+    dashboard = ROOT / "Ground Station"
+    files.extend(dashboard / name for name in dashboard_files(dashboard))
     files.append(ROOT / "Tests/synthetic-bench.csv")
     files.extend(ROOT / name for name in (
         "Sensors/BNO085/SH2/NOTICE.txt", "Sensors/BNO085/SH2/LICENSE.txt",

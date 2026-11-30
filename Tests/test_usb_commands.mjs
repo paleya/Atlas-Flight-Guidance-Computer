@@ -14,7 +14,7 @@ const byId=id=>{
   if(!ids.has(id)) ids.set(id,element());
   return ids.get(id);
 };
-const controls=["TIME","ZERO","SETUP","PAD","REF","BEEP","CAM","PING","RECOVER","SERVO","INITIAL","PYRO_CFG","PYRO_ARM","PYRO_DISARM","PYRO_FIRE","HIL_START","HIL_SET","HIL_REF","HIL_STOP"].map(cmd=>({...element(),dataset:{cmd,channel:'1'}}));
+const controls=["TIME","ZERO","SETUP","SENSOR_CHECK","PAD","REF","BEEP","CAM","PING","RECOVER","SERVO","INITIAL","PYRO_CFG","PYRO_ARM","PYRO_DISARM","PYRO_FIRE","HIL_START","HIL_SET","HIL_REF","HIL_STOP"].map(cmd=>({...element(),dataset:{cmd,channel:'1'}}));
 globalThis.document={getElementById:byId,querySelectorAll:()=>controls,
   createElement:element,createDocumentFragment:element};
 globalThis.window={addEventListener(){}};
@@ -53,11 +53,17 @@ await import("../Ground Station/station.mjs");
 globalThis.setInterval=realInterval;
 const mountFields = 'fin0_pwm=3 fin90_pwm=4 fin180_pwm=5 fin270_pwm=6 crown_cw_horn_dir=1';
 const pwmChannels = [3, 4, 5, 6];
+const directionInputs = pwmChannels.map(ch => byId('hil-dir' + ch));
+const directionValues = () => directionInputs.map(input => input.value);
+const unsetDirections = ['0', '0', '0', '0'];
 const mountLabels = prefix => pwmChannels.map(ch => byId(prefix + ch).textContent);
 const expectedMount = ['PWM 3 (0°)', 'PWM 4 (90°)', 'PWM 5 (180°)', 'PWM 6 (270°)'];
 assert.deepEqual(mountLabels('servo-option-'), expectedMount);
 assert.match(byId('servo-mount').textContent, /Reference mounting angles/);
+assert.ok(directionInputs.every(input => input.disabled), 'Disconnected direction fields are read-only.');
+for (const input of directionInputs) input.value = '1';
 await byId("connect").onclick();
+assert.deepEqual(directionValues(), unsetDirections, 'A new connection discards previous direction selections.');
 assert.ok(controls.find(b=>b.dataset.cmd==="TIME").disabled);
 async function receive(payload) {
   incoming.enqueue(new TextEncoder().encode(frame(payload)));
@@ -177,7 +183,7 @@ await receive("D1,1,5,,calibration,boot,schema=1 role=0 " + mountFields);
 assert.deepEqual(mountLabels('servo-option-'), expectedMount);
 assert.deepEqual(mountLabels('hil-mount-'), expectedMount);
 assert.match(byId('servo-mount').textContent, /Recorded mounting angles.*clockwise crown turn moves each horn clockwise/);
-assert.deepEqual(pwmChannels.map(ch => byId('hil-dir' + ch).value), ['0', '0', '0', '0']);
+assert.deepEqual(directionValues(), unsetDirections);
 const pad = controls.find(b => b.dataset.cmd === "PAD");
 assert.equal(pad.disabled, true);
 await receive("G1,1,0,0,0,1,100");
@@ -195,7 +201,10 @@ byId('servo-channel').value='4'; byId('servo-angle').value='-12.5'; byId('servo-
 await controls.find(b=>b.dataset.cmd==='SERVO').onclick();
 let packet=unframe(transmitted.trimEnd()).split(',');
 assert.deepEqual(packet.slice(2),['SERVO','4','-12500','500']);
+const receiptRows = () => byId('test-receipts').children.map(row => row.children.map(td => td.textContent));
+assert.deepEqual(receiptRows()[0], ['Servo · PWM 4',packet[1],'Ground bridge · LoRa','Awaiting reply']);
 await receive('A1,'+packet[1]+',QUEUED');
+assert.match(receiptRows()[0][3], /Flight computer replied · queued/);
 byId('initial-pn').value='1.25'; byId('initial-vd').value='-2';
 await controls.find(b=>b.dataset.cmd==='INITIAL').onclick();
 packet=unframe(transmitted.trimEnd()).split(',');
@@ -224,19 +233,26 @@ assert.equal(byId('alt').textContent,'3.0'); assert.equal(byId('speed').textCont
 assert.equal(byId('alt-source').textContent,'ESKF · above launch pad');
 // A HIL session holds only virtual controller inputs; normal telemetry stays real.
 const command = name => controls.find(b=>b.dataset.cmd===name);
-const hilRecord = (seq,ms,enabled,token) => `D1,${seq},${ms},,calibration,hil_status,enabled=${enabled} session=${token} speed_mm_s=200000 altitude_msl_mm=700000 limit_mdeg=10000 dir3=1 dir4=-1 dir5=1 dir6=-1 lease_ms=1900 ready=1 stop_reason=0`;
+const hilRecord = (seq,ms,enabled,token) => `D1,${seq},${ms},,calibration,hil_status,enabled=${enabled} session=${token} speed_mm_s=200000 altitude_msl_mm=700000 limit_mdeg=10000 dir3=1 dir4=-1 dir5=1 dir6=-1 lease_ms=${enabled ? 1900 : 0} ready=${enabled} stop_reason=0`;
 await receive('D1,6,120,,calibration,pyro_status,armed=0 populated_mask=1 active_mask=0 supply_present=0 hardware_fault=0 sample_age_ms=10');
 await receive(hilRecord(7,121,0,0));
 byId('hil-speed').value='200'; byId('hil-altitude').value='700'; byId('hil-limit').value='10';
 await command('HIL_START').onclick();
-assert.match(byId('command-status').textContent,/Choose the measured/);
+assert.match(byId('command-status').textContent,/Start was not sent.*direction.*unset/);
+assert.equal(byId('hil-command-error').textContent, byId('command-status').textContent);
+assert.equal(byId('hil-command-error').hidden, false);
 for (const n of [3,4,5,6]) byId('hil-dir'+n).value=n%2 ? '1' : '-1';
 await command('HIL_START').onclick(); packet=unframe(transmitted.trimEnd()).split(',');
 const hilToken=packet[1];
+assert.equal(byId('hil-command-error').hidden, true);
+assert.equal(byId('hil-banner').textContent, 'HIL start requested');
+assert.equal(byId('hil-status').textContent, 'Awaiting device confirmation.');
 assert.deepEqual(packet.slice(2),['HIL_START','200000','700000','10000','1','-1','1','-1']);
 await receive('A1,'+hilToken+',QUEUED');
+assert.equal(byId('hil-status').textContent, 'Awaiting device confirmation.');
 await receive(hilRecord(8,122,1,hilToken));
 assert.match(byId('hil-status').textContent,/Ready.*this station/);
+assert.match(byId('hil-banner').textContent, /deployment commands inhibited/);
 assert.equal(byId('hil-banner').hidden,false);
 assert.equal(byId('alt').textContent,'3.0'); // Never replace real estimator cards with scenario values.
 for (const name of ['PAD','SETUP','ZERO','REF','INITIAL','SERVO','PYRO_CFG','PYRO_ARM','PYRO_FIRE'])
@@ -257,6 +273,8 @@ assert.equal(byId('hil-banner').hidden,true);
 await command('HIL_START').onclick(); packet=unframe(transmitted.trimEnd()).split(','); const nextHil=packet[1];
 await receive('A1,'+nextHil+',QUEUED'); await receive(hilRecord(11,1124,1,nextHil));
 browserMs+=1600; refresh(); await new Promise(resolve=>setImmediate(resolve));
+assert.match(byId('hil-banner').textContent, /Last report showed an active HIL session/);
+assert.match(byId('hil-status').textContent, /stale.*current state unknown/);
 assert.equal(command('HIL_SET').disabled,true); assert.equal(command('HIL_STOP').disabled,false);
 const beforeStale=transmitted;
 await receive(hilRecord(12,2724,1,nextHil));
@@ -299,6 +317,7 @@ assert.equal(byId("phase").textContent, "Recovered");
 assert.equal(byId("coords").textContent, coordinates);
 await byId("connect").onclick();
 assert.ok(closed && time.disabled);
+assert.deepEqual(directionValues(), unsetDirections, 'Disconnect clears the direction selectors.');
 assert.equal(byId("coords").textContent, coordinates);
 assert.match(byId("fix").textContent, /Last valid fix/);
 console.log("USB commands, phase gating, recovery, link silence and disconnect passed.");
@@ -560,6 +579,11 @@ for (const [cmd, args] of [['BEEP', ['4800', '100']], ['REF', ['101325']]]) {
   assert.deepEqual(request, [cmd, ...args]);
   await receive('A1,' + id + ',OK');
 }
+for (const input of directionInputs) input.value = '1';
+await receive('D1,1,0,,calibration,boot,schema=1');
+assert.deepEqual(directionValues(), ['1', '1', '1', '1'], 'A retransmitted boot row preserves selections.');
+await receive('D1,1,8,,calibration,boot,schema=1');
+assert.deepEqual(directionValues(), unsetDirections, 'A confirmed recorder restart discards every selection.');
 incoming.close();
 await new Promise(resolve => setImmediate(resolve));
 assert.equal(closed, true);
@@ -587,3 +611,271 @@ await receive('D1,5,1100,,coast,height,relative_mm=35000 relative_valid=1');
 assert.equal(byId('alt').textContent, '35.0');
 await byId('connect').onclick();
 console.log('USB input recovers or closes cleanly, integer commands use decimal wire values, and pressure fallback respects observation order.');
+
+await byId('connect').onclick();
+const startButton = command('HIL_START');
+const writesBeforeSafetyReports = writeCalls;
+await receive(hilRecord(1,0,0,0));
+assert.equal(startButton.disabled, true, 'A missing deployment report keeps Start disabled.');
+assert.equal(byId('hil-availability').hidden, false);
+assert.match(byId('hil-availability').textContent, /Deployment status/);
+const incompleteOrActive = ['armed=0', 'active_mask=0', 'armed=1 active_mask=0', 'armed=0 active_mask=1'];
+for (const [i, fields] of incompleteOrActive.entries()) {
+  await receive(`D1,${i+2},${i+1},,calibration,pyro_status,${fields}`);
+  assert.equal(startButton.disabled, true, fields);
+}
+await receive('D1,6,5,,calibration,pyro_status,armed=0 active_mask=0');
+assert.equal(startButton.disabled, false);
+assert.equal(byId('hil-availability').hidden, true);
+await receive('D1,7,6,,calibration,hil_status,session=0');
+assert.equal(startButton.disabled, true, 'A newer HIL report without an enabled field is inconclusive.');
+await receive('D1,8,7,,calibration,hil_status,enabled=0');
+assert.equal(startButton.disabled, true, 'Start stays disabled when the HIL state cannot be displayed.');
+await receive(hilRecord(9,8,1,42));
+assert.equal(startButton.disabled, true, 'An active device report keeps Start disabled.');
+await receive(hilRecord(10,2005,0,0));
+assert.equal(startButton.disabled, true, 'An inactive HIL report cannot make an old deployment report current.');
+await receive('D1,11,2010,,calibration,pyro_status,armed=0 active_mask=0');
+await receive('D1,12,2011,,calibration,hil_status,enabled=0 ready=1');
+assert.equal(startButton.disabled, true, 'Contradictory HIL state bits do not establish an inactive session.');
+assert.equal(writeCalls, writesBeforeSafetyReports);
+await byId('connect').onclick();
+
+const writesBeforeObservation = writeCalls;
+await byId('connect').onclick();
+assert.match(byId('hil-status').textContent, /Waiting for a HIL report/);
+const observedHil = hilRecord(1,100,1,42);
+await receive(observedHil);
+await byId('connect').onclick();
+assert.match(byId('hil-banner').textContent, /Last USB report/);
+assert.match(byId('hil-status').textContent, /Disconnected.*current HIL state unknown.*Last USB report · Ready/);
+assert.equal(byId('hil-readback').textContent, '');
+assert.equal(byId('hil-control').textContent, '');
+assert.equal(command('HIL_START').disabled, true);
+
+await openCsv('hil-observation.csv', csvHeader + observedHil.slice(3) + '\n2,2500,,calibration,health,log_drops=0\n');
+assert.match(byId('hil-status').textContent, /stale at this replay position.*last recorded state · Ready/);
+byId('scrub').value = '0';
+byId('scrub').oninput();
+assert.equal(byId('hil-banner').textContent, 'Recorded HIL session');
+assert.equal(byId('hil-status').textContent, 'Read-only replay · recorded state · Ready');
+assert.ok(directionInputs.every(input => input.disabled), 'Direction choices are unavailable during replay.');
+assert.ok(['hil-speed', 'hil-altitude', 'hil-limit'].every(id => byId(id).disabled));
+assert.match(byId('hil-readback').textContent, /^Recorded · /);
+assert.equal(command('HIL_START').disabled, true);
+assert.equal(writeCalls, writesBeforeObservation);
+for (const fields of ['ready=1', 'enabled=2 ready=1', 'enabled=0', 'enabled=1 ready=-1']) {
+  await openCsv('partial-status.csv', csvHeader + '1,100,,calibration,hil_status,' + fields + '\n');
+  assert.match(byId('hil-status').textContent, /State unavailable/);
+  assert.equal(byId('hil-banner').hidden, true);
+  assert.doesNotMatch(byId('hil-readback').textContent, /NaN|undefined/);
+}
+await openCsv('partial-control.csv', csvHeader + '1,5,,calibration,hil_status,enabled=1 ready=0\n' +
+    '2,6,,calibration,roll_control,inhibit=0\n');
+assert.match(byId('hil-control').textContent, /Control state unavailable/);
+assert.doesNotMatch(byId('hil-control').textContent, /NaN|undefined/);
+console.log('HIL display distinguishes pending, confirmed, stale, disconnected and recorded reports.');
+
+await byId('connect').onclick();
+const deployment = byId('pyro-status'), channelOne = byId('pyro-readback-1');
+for (const [index, fields] of ['active_mask=0', 'armed=2 supply_present=-1 hardware_fault=2 sample_age_ms=-1'].entries()) {
+  await receive(`D1,${index+1},${index},,calibration,pyro_status,${fields}`);
+  assert.equal(deployment.textContent, 'Arming state unknown · feed unknown · ADC age unknown · hardware fault status unknown');
+}
+const knownStatus = '3,3,,calibration,pyro_status,armed=0 supply_present=0 hardware_fault=0 sample_age_ms=10';
+const channelStatus = '4,4,,calibration,pyro1,mode=2';
+await receive('D1,' + knownStatus);
+await receive('D1,' + channelStatus);
+assert.equal(deployment.textContent, 'Disarmed · feed absent · ADC age 10 ms');
+assert.match(channelOne.textContent, /at — m AGL.*—\/3 pulses/);
+await byId('connect').onclick();
+assert.match(deployment.textContent, /^Disconnected.*current deployment state unknown.*Last USB report · Disarmed/);
+assert.match(channelOne.textContent, /^Last USB report · /);
+await openCsv('deployment-observation.csv', csvHeader + knownStatus + '\n' + channelStatus + '\n');
+assert.equal(deployment.textContent, 'Recorded · Disarmed · feed absent · ADC age 10 ms');
+assert.match(channelOne.textContent, /^Recorded · /);
+console.log('Deployment readouts preserve unknown fields and identify historical reports.');
+
+// Receipt matching is scoped to the serial session and confirmed recorder boot.
+await byId('connect').onclick();
+await receive('G1,0,0,0,0,0,0');
+assert.match(byId('hil-availability').textContent, /Ground bridge status received/);
+await receive('D1,1,0,,calibration,boot,schema=1 role=0');
+assert.match(byId('hil-availability').textContent, /No HITL status report/);
+for (const [device, result, expected] of [
+  [1,'SENSOR_OK','sample check passed'], [2,'SENSOR_STALE','sample stale'],
+  [3,'SENSOR_NO_SAMPLE','no sample available'], [4,'SENSOR_CHECK_READING','check the reading'],
+  [5,'STATE','rejected (STATE)'], [6,'SENSOR_OK','sample check passed'],
+  [7,'SENSOR_SAMPLE','sample available']
+]) {
+  byId('check-sensor').value = String(device);
+  assert.equal(command('SENSOR_CHECK').disabled, false);
+  await command('SENSOR_CHECK').onclick();
+  const [,id,...args] = unframe(transmitted.trimEnd()).split(',');
+  assert.deepEqual(args, ['SENSOR_CHECK', String(device)]);
+  assert.equal(receiptRows()[0][1],id);
+  await receive('A1,0'+id+','+result);
+  assert.equal(receiptRows()[0][3],'Awaiting reply', 'Ignore a malformed request ID.');
+  await receive('A1,'+id+','+result);
+  assert.equal(receiptRows()[0][3], 'Flight computer replied · ' + expected);
+}
+await command('SETUP').onclick();
+const groupId = receiptRows()[0][1];
+assert.equal(receiptRows()[0][0], 'All sensors · calibration');
+await receive('A1,'+groupId+',EXPIRED');
+assert.match(receiptRows()[0][3], /unconfirmed.*EXPIRED/);
+await command('SENSOR_CHECK').onclick();
+const lateId = receiptRows()[0][1];
+await receive('D1,2,100,,calibration,sensor_check,gnss=1');
+assert.equal(receiptRows()[0][3], 'Awaiting reply', 'Passive telemetry cannot acknowledge a request.');
+await receive('A1,'+groupId+',QUEUED');
+assert.match(receiptRows()[1][3], /Later flight-computer reply · queued/);
+assert.equal(receiptRows()[0][3], 'Awaiting reply', 'A late result cannot acknowledge the newer request.');
+await new Promise(resolve => setTimeout(resolve,3600));
+assert.match(receiptRows()[0][3], /timed out.*unconfirmed/);
+await receive('A1,'+lateId+',SENSOR_NO_SAMPLE');
+assert.match(receiptRows()[0][3], /Later flight-computer reply · no sample available/);
+await receive('A1,'+lateId+',ID_CONFLICT');
+await receive('A1,'+lateId+',SENSOR_OK');
+assert.match(receiptRows()[0][3], /ID conflict.*unconfirmed/, 'Conflicting IDs cannot prove which test was acknowledged.');
+await command('SENSOR_CHECK').onclick();
+const interruptedCheckId = receiptRows()[0][1];
+await command('HIL_STOP').onclick();
+assert.match(receiptRows()[0][3], /priority.*unconfirmed/);
+await receive('A1,'+interruptedCheckId+',SENSOR_OK');
+assert.match(receiptRows()[0][3], /Later flight-computer reply · sample check passed/);
+await receive('A1,'+unframe(transmitted.trimEnd()).split(',')[1]+',OK');
+await command('SENSOR_CHECK').onclick();
+const preBoot = receiptRows()[0][1];
+await receive('D1,1,8,,calibration,boot,schema=1 role=0');
+assert.match(receiptRows()[0][3], /restarted.*unconfirmed/);
+await receive('A1,'+preBoot+',SENSOR_OK');
+assert.match(receiptRows()[0][3], /restarted.*unconfirmed/);
+await command('SENSOR_CHECK').onclick();
+const previousConnection = receiptRows()[0][1];
+await byId('connect').onclick();
+assert.match(receiptRows()[0][3], /Disconnected.*unconfirmed/);
+await byId('connect').onclick();
+await receive('A1,'+previousConnection+',SENSOR_OK');
+assert.match(receiptRows()[0][3], /Disconnected.*unconfirmed/);
+await receive('D1,1,0,,calibration,boot,schema=1 role=0');
+for (let i = 0; i < 33; i++) {
+  await command('SENSOR_CHECK').onclick();
+  await receive('A1,'+receiptRows()[0][1]+',SENSOR_SAMPLE');
+}
+assert.equal(receiptRows().length, 32);
+assert.equal(receiptRows()[0][2], 'USB · radio route unverified');
+await openCsv('read-only.csv', csvHeader + '1,50,,calibration,sensor_check,gnss=1\n');
+assert.equal(command('SENSOR_CHECK').disabled,true);
+assert.equal(receiptRows().length,32);
+console.log('Live sensor and servo receipts distinguish matched recorder replies, uncertain delivery and session changes.');
+
+// Each navigation leaves this document. Load a fresh station module for the
+// next case, as a browser would after returning to the ground station.
+async function newNavigationPage(name, requestPort) {
+  ids.clear();
+  const navigations = [], listeners = new Map();
+  globalThis.window = {
+    location: {assign(url) { navigations.push(url); }, reload() { navigations.push('reload'); }},
+    addEventListener(type, callback) { listeners.set(type, callback); }
+  };
+  navigator.serial.requestPort = requestPort;
+  byId('series').value = 'relative';
+  globalThis.setInterval = fn => { refresh = fn; return 0; };
+  try { await import('../Ground Station/station.mjs?navigation=' + name); }
+  finally { globalThis.setInterval = realInterval; }
+  return {navigations, listeners};
+}
+function gate() {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  return {promise, release};
+}
+const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+const simulatorUrl = 'simulator.html';
+{
+  const chooser = gate();
+  let opens = 0;
+  const {navigations, listeners} = await newNavigationPage('chooser', () => chooser.promise);
+  const connecting = byId('connect').onclick();
+  await byId('enter-simulator').onclick();
+  assert.deepEqual(navigations, [simulatorUrl], 'An unresolved chooser does not delay simulator entry.');
+  chooser.release({async open() { opens++; }});
+  await connecting;
+  assert.equal(opens, 0, 'A selection returned after leaving cannot open the device.');
+  listeners.get('pageshow')({persisted:false});
+  assert.deepEqual(navigations, [simulatorUrl]);
+  listeners.get('pageshow')({persisted:true});
+  assert.deepEqual(navigations, [simulatorUrl, 'reload'], 'History restoration begins a fresh station session.');
+}
+{
+  const opening = gate(), closing = gate(), events = [];
+  const pendingPort = {
+    async open() { events.push('opening'); await opening.promise; },
+    async close() { events.push('closing'); await closing.promise; }
+  };
+  const {navigations} = await newNavigationPage('opening', async () => pendingPort);
+  const connecting = byId('connect').onclick();
+  await nextTurn();
+  assert.deepEqual(events, ['opening']);
+  const entering = byId('enter-simulator').onclick();
+  await nextTurn();
+  assert.deepEqual(navigations, [], 'Navigation waits for a port already opening.');
+  opening.release();
+  await nextTurn();
+  assert.deepEqual(events, ['opening', 'closing']);
+  assert.deepEqual(navigations, [], 'Navigation waits for the abandoned port to close.');
+  closing.release();
+  await Promise.all([connecting, entering]);
+  assert.deepEqual(navigations, [simulatorUrl]);
+}
+{
+  const closing = gate();
+  let requests = 0, fileReads = 0;
+  const {navigations} = await newNavigationPage('active', async () => { requests++; return serialPort; });
+  await byId('connect').onclick();
+  const writes = writeCalls, aborts = abortedWrites;
+  waitForClose = () => closing.promise;
+  const file = {name:'late.csv', stream() { fileReads++; return new Blob([csvHeader + beforeDamage]).stream(); }};
+  const selectFile = () => byId('file').onchange({target:{files:[file]}});
+  const pendingFile = selectFile();
+  const entering = byId('enter-simulator').onclick();
+  const duplicate = byId('enter-simulator').onclick();
+  const lateConnect = byId('connect').onclick(), lateFile = selectFile();
+  await nextTurn();
+  assert.deepEqual(navigations, [], 'Pending USB teardown completes before entering the simulator.');
+  closing.release();
+  await Promise.all([pendingFile, entering, duplicate, lateConnect, lateFile]);
+  waitForClose = null;
+  assert.deepEqual(navigations, [simulatorUrl]);
+  assert.equal(fileReads, 0, 'Selecting the simulator supersedes all pending file selections.');
+  assert.equal(requests, 1);
+  assert.equal(writeCalls, writes);
+  assert.equal(abortedWrites, aborts + 1);
+}
+{
+  const {listeners} = await newNavigationPage('history', async () => serialPort);
+  await byId('connect').onclick();
+  closed = false;
+  const writes = writeCalls, aborts = abortedWrites;
+  listeners.get('pagehide')({persisted:true});
+  await nextTurn();
+  assert.equal(closed, true, 'Leaving through browser history releases the live connection.');
+  assert.equal(abortedWrites, aborts + 1);
+  assert.equal(writeCalls, writes);
+}
+{
+  const {navigations} = await newNavigationPage('reading', () => assert.fail('CSV import requested USB'));
+  let stream;
+  const file = {name:'interrupted.csv', stream:() => new ReadableStream({start(controller) { stream = controller; }})};
+  const loading = byId('file').onchange({target:{files:[file]}});
+  await nextTurn();
+  assert.equal(byId('mode').textContent, 'Loading CSV');
+  await byId('enter-simulator').onclick();
+  stream.enqueue(new TextEncoder().encode(csvHeader + beforeDamage + afterDamage));
+  stream.close();
+  await loading;
+  assert.deepEqual(navigations, [simulatorUrl]);
+  assert.notEqual(byId('mode').textContent, 'CSV replay', 'A late read cannot publish an obsolete replay.');
+}
+console.log('Simulator navigation releases USB, invalidates delayed operations and resets restored pages.');

@@ -50,6 +50,9 @@ class KitTest(unittest.TestCase):
             for relative in ("output/Atlas-Package-Manager-Windows-x64.zip", "Tools/firmware.py", "Flash.ps1",
                              "Docs/Firmware-Updates.md", "output/pdf/Firmware-Updates.pdf"):
                 shutil.copyfile(ROOT / relative, root / relative)
+            dashboard = ROOT / "Ground Station"
+            for name in kit.dashboard_files(dashboard):
+                shutil.copyfile(dashboard / name, root / "Ground Station" / name)
             for role in ("flight", "ground"):
                 fixture(root, role)
                 package(role, root, root / "build/deploy" / role)
@@ -69,6 +72,8 @@ class KitTest(unittest.TestCase):
                 verify(root / "build/deploy/flight/manifest.json", "flight")
             with zipfile.ZipFile(destination) as archive:
                 self.assertIsNone(archive.testzip())
+                for name in kit.dashboard_files(dashboard):
+                    self.assertEqual(archive.read("Ground Station/" + name), (dashboard / name).read_bytes())
                 for relative in ("output/Atlas-Package-Manager-Windows-x64.zip", "Docs/Firmware-Updates.md", "output/pdf/Firmware-Updates.pdf"):
                     self.assertEqual(archive.read(relative), (ROOT / relative).read_bytes())
                 archive.extractall(extracted)

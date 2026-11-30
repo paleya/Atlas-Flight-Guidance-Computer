@@ -3,7 +3,6 @@
 #include "main.h"
 #include "cmsis_os2.h"
 
-typedef enum { DEV_LSM = 1, DEV_ADXL, DEV_MMC, DEV_MS, DEV_BNO, DEV_GNSS, DEV_ADC } Device;
 typedef enum { TASK_MOTION, TASK_ENV, TASK_GNSS, TASK_LINK, TASK_SD, TASK_PYRO, TASK_COUNT } Service;
 extern I2C_HandleTypeDef hi2c1;
 extern SPI_HandleTypeDef hspi2, hspi3;

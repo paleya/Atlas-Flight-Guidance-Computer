@@ -3,7 +3,8 @@
 <title>Atlas · Ground station</title><link rel="stylesheet" href="station.css"></head>
 <body>
 <header><div class="head"><strong class="wordmark">ATLAS</strong><span class="divider"></span><span>Ground station</span>
-<span id="mode" class="mode">Disconnected</span></div></header>
+<span id="mode" class="mode">Disconnected</span>
+<button id="enter-simulator" class="simulator-toggle" type="button" title="Open the software simulator. This disconnects any live USB session.">Enter simulator</button></div></header>
 <main>
 <nav class="tabs" aria-label="Station views"><button id="tab-flight" aria-pressed="true">Flight</button><button id="tab-questions" aria-pressed="false">Questions</button></nav>
 <div id="page-flight">
@@ -66,6 +67,11 @@
 <div class="controls-body"><div class="control-row"><button data-cmd="TIME">Sync laptop UTC</button><button data-cmd="ZERO">Zero state / height</button></div>
 <div class="control-row"><button data-cmd="PING">Check radio round trip</button></div>
 <div class="control-row"><button data-cmd="SETUP">Calibrate sensors</button><button data-cmd="PAD">Enter on-pad</button></div>
+<div class="inputs"><label>Sensor health<select id="check-sensor">
+<option value="1">LSM6DSV16B</option><option value="2">ADXL375</option><option value="3">MMC5983MA</option>
+<option value="4">MS5611</option><option value="5">BNO085</option><option value="6">NEO-M9N</option><option value="7">ADC</option>
+</select></label><button data-cmd="SENSOR_CHECK" disabled>Check selected sensor</button></div>
+<p class="muted">Reads the latest onboard sample check. Both boards need firmware that supports individual sensor requests.</p>
 <div class="inputs"><label>RunCam Split 4 V2<select id="camera-action">
 <option value="START">Start recording</option><option value="STOP">Stop recording</option>
 <option value="CONFIRM_STANDBY">Confirm observed video standby</option>
@@ -79,10 +85,15 @@
 <p class="muted" id="command-status" role="status">Connect a live recorder to send commands.</p></div></section>
 </div>
 <div class="commissioning">
+<section class="panel test-receipts" aria-labelledby="test-receipts-title">
+<div class="panel-head"><h2 id="test-receipts-title">Live test receipts</h2><span class="muted">Latest 32 requests</span></div>
+<p class="panel-note">Each reply is matched to a request ID from this page. Queued means accepted for scheduling. Physical servo movement and calibration completion need separate verification.</p>
+<div class="scroll"><table><thead><tr><th scope="col">Test</th><th scope="col">Request ID</th><th scope="col">Connection</th><th scope="col">Result</th></tr></thead>
+<tbody id="test-receipts"><tr><td colspan="4" class="empty">No live servo or sensor requests in this page session.</td></tr></tbody></table></div></section>
 <section class="panel controls hil-panel"><div class="panel-head"><h2>Hardware-in-the-loop roll test</h2><span class="muted">Calibration only</span></div>
 <div class="controls-body">
 <p>Set simulated airspeed and altitude, then rotate the airframe about its length. The real IMU drives the roll controller and PWM3–6. Navigation readings above remain real.</p>
-<p class="muted">Flight and HIL use the same positive CFD fit mirrored about neutral for negative commands. HIL keeps the vehicle in Calibration. Disconnect deployment loads and leave the physical arm link open. Choose each measured servo direction before starting.</p>
+<p class="muted">Flight and HIL use the same positive CFD fit mirrored about neutral for negative commands. HIL keeps the vehicle in Calibration. Disconnect deployment loads and leave the physical arm link open. The angles below identify each servo's mounting position. Each direction selector represents a separate electrical calibration.</p>
 <div class="inputs"><label>Airspeed <span>m/s</span><input id="hil-speed" type="number" min="0" max="320" step="0.001" value="200"></label>
 <label>Altitude <span>m MSL</span><input id="hil-altitude" type="number" min="0" max="2200" step="0.001" value="700"></label>
 <label>Travel cap <span>° each direction</span><input id="hil-limit" type="number" min="0.1" max="30" step="0.1" value="10"></label></div>
@@ -91,8 +102,10 @@
 <label><span id="hil-mount-4">PWM 4</span> positive roll<select id="hil-dir4"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label>
 <label><span id="hil-mount-5">PWM 5</span> positive roll<select id="hil-dir5"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label>
 <label><span id="hil-mount-6">PWM 6</span> positive roll<select id="hil-dir6"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label></div>
-<div class="control-row"><button data-cmd="HIL_START">Start HIL</button><button data-cmd="HIL_SET">Apply airspeed / altitude</button></div>
-<div class="control-row"><button data-cmd="HIL_REF">Capture current orientation</button><button data-cmd="HIL_STOP" class="stop">Stop HIL / neutral</button></div>
+<div class="control-row"><button data-cmd="HIL_START" aria-describedby="hil-status hil-availability hil-command-error" disabled>Start HIL</button><button data-cmd="HIL_SET" disabled>Apply airspeed / altitude</button></div>
+<div class="control-row"><button data-cmd="HIL_REF" disabled>Capture current orientation</button><button data-cmd="HIL_STOP" class="stop" disabled>Stop HIL / neutral</button></div>
+<p id="hil-availability" class="muted" role="status">Waiting for the live dashboard and flight-computer status.</p>
+<p id="hil-command-error" role="status" hidden></p>
 <p id="hil-status" role="status">Waiting for HIL status</p><p id="hil-readback" class="muted"></p><p id="hil-control" class="muted"></p>
 <p class="muted">Hold still for alignment after Start; wait for Ready before moving. Keep this page in the foreground. Stop, link timeout (2 s) or a sensor fault returns all channels to 1520 µs. CFD coverage: 50–320 m/s, 100–1400 m MSL; unsupported or non-monotonic points stay neutral. Travel and direction changes require a new session.</p>
 </div></section>
@@ -153,7 +166,7 @@
 </div>
 <section id="page-questions" class="panel questions" hidden>
 <h1>Questions and open checks</h1><p>Record the answers in the project configuration and requirements audit before enabling the corresponding flight functions.</p>
-<h2>Servo mounting</h2><p>Which pulse direction produces positive roll on each of PWM3–6? Linkage ratios are 1:1; fin travel is ±30°. Autonomous control remains neutral until the four signs are configured.</p>
+<h2>Servo direction calibration</h2><p>The mounting positions and crown-to-horn rotation are documented. The electrical pulse direction for positive roll remains unverified on each of PWM3–6. Linkage ratios are 1:1 and fin travel is ±30°. Autonomous roll remains inhibited.</p>
 <h2>CFD coverage</h2><p>Flight and HIL mirror the positive neutral-relative response for negative commands. This is the approved model assumption for the positive-only CFD samples. Control uses 50–320 m/s and 100–1400 m MSL and rejects non-monotonic branches. Verify the assumed response on the airframe. Body-longitudinal roll is My in the CAD equations.</p>
 <h2>Airframe and flight tests</h2><p>Confirm wet/dry inertia and burn duration. The current estimate uses constant 0.18 kg·m². Qualify phase thresholds, voltage-divider measurements, open/closed continuity readings, pulse widths, and execution times on the assembled board.</p>
 <h2>Hardware readiness</h2><p>Verify recording visually, the regulated servo rail under simultaneous load, SD throughput, and the physical pyro arm link. Its armed feed is measured by ADC; there is no separate digital switch input in the available pin mapping.</p>

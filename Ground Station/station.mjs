@@ -10,7 +10,7 @@ const finAngles = [0, 90, 180, 270];
 let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
 let replayBoots = [];
 let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
-let closingPort = null;
+let closingPort = null, openingPort = null, leavingStation = false;
 let recovered = false, lastDraw = '', bridge = null;
 let writing = null;
 let hilOwned = 0, hilStartedAt = 0, hilSeen = false, hilLastPing = 0, hilReportAt = null;
@@ -60,6 +60,70 @@ const titles = {
 };
 const deviceNames =
     ['', 'LSM6DSV16B', 'ADXL375', 'MMC5983MA', 'MS5611', 'BNO085', 'NEO-M9N', 'ADC'];
+const testReceipts = [];
+let receiptSession = 0;
+const sensorResults = new Map([
+  ['SENSOR_OK', 'sample check passed'], ['SENSOR_CHECK_READING', 'check the reading'],
+  ['SENSOR_NO_SAMPLE', 'no sample available'], ['SENSOR_STALE', 'sample stale'],
+  ['SENSOR_SAMPLE', 'sample available']
+]);
+
+function requestId() {
+  const max = 2147483646;
+  let id = crypto.getRandomValues(new Uint32Array(1))[0] % max + 1;
+  // A delayed reply only contains its ID. Keep displayed receipts unambiguous.
+  while (ack?.id === id || testReceipts.some(row => row.id === id)) id = id % max + 1;
+  return id;
+}
+function renderReceipts() {
+  const rows = testReceipts.map(receipt => {
+    const row = document.createElement('tr');
+    for (const text of [receipt.target, String(receipt.id), receipt.route, receipt.result]) {
+      const cell = document.createElement('td');
+      cell.textContent = text;
+      row.append(cell);
+    }
+    return row;
+  });
+  $('test-receipts').replaceChildren(...rows);
+}
+function trackTest(id, command, args) {
+  let target;
+  if (command === 'SENSOR_CHECK') target = deviceNames[args[1]] + ' sample check';
+  else if (command === 'SERVO') target = 'Servo · PWM ' + args[1];
+  else if (command === 'SETUP') target = 'All sensors · calibration';
+  else return;
+  const receipt = {id, command, target, session: receiptSession, settled: false,
+    route: bridge ? 'Ground bridge · LoRa' : 'USB · radio route unverified', result: 'Awaiting reply'};
+  testReceipts.unshift(receipt);
+  if (testReceipts.length > 32) testReceipts.pop();
+  renderReceipts();
+  return receipt;
+}
+function recordTestReply(id, code) {
+  const row = testReceipts.find(item => item.id === id && item.session === receiptSession);
+  if (!row || mode !== 'live' || disconnecting || leavingStation) return;
+  if (row.settled && code !== 'ID_CONFLICT') return;
+  if (bridge) row.route = 'Ground bridge · LoRa';
+  const reply = row.result === 'Awaiting reply' ? 'Flight computer replied' : 'Later flight-computer reply';
+  if (code === 'ID_CONFLICT') {
+    row.result = 'Request ID conflict · flight-computer receipt unconfirmed';
+  } else if (row.command === 'SENSOR_CHECK' && sensorResults.has(code)) {
+    row.result = reply + ' · ' + sensorResults.get(code);
+  } else if (row.command !== 'SENSOR_CHECK' && code === 'QUEUED') {
+    row.result = reply + ' · queued';
+  } else if (['STATE', 'HIL_ACTIVE', 'RADIO_ONLY', 'RANGE'].includes(code)) {
+    row.result = reply + ' · rejected (' + code + ')';
+  } else {
+    // EXPIRED can originate at either end. A later, specific response may
+    // still establish receipt. Conflicting IDs above are terminal.
+    row.result = 'Flight-computer receipt unconfirmed · ' + code;
+    renderReceipts();
+    return;
+  }
+  row.settled = true;
+  renderReceipts();
+}
 const age = t =>
     t < 1000 ? Math.max(0, Math.round(t)) + ' ms' : (Math.max(t, 0) / 1000).toFixed(1) + ' s';
 const uptime = t => new Date(t).toISOString().slice(11, 19) +
@@ -70,11 +134,18 @@ const deviceState = (gnss, value) => gnss && [0, 1, 2, 3].includes(value) ?
 function notice(s) {
   $('notice').textContent = s;
 }
-function message(s) {
+function message(s, hilFailure = false) {
   $('command-status').textContent = s;
+  const error = $('hil-command-error');
+  error.hidden = !hilFailure;
+  error.textContent = hilFailure ? s : '';
 }
-function stopAck() {
+function stopAck(reason) {
   if (ack) {
+    if (reason && ack.receipt && !ack.receipt.settled) {
+      ack.receipt.result = reason + ' · receipt unconfirmed';
+      renderReceipts();
+    }
     clearTimeout(ack.timer);
     clearTimeout(ack.retry);
   }
@@ -82,7 +153,7 @@ function stopAck() {
 }
 async function writeLive(value) {
   const output = writer;
-  if (!output || disconnecting) throw Error('USB is disconnected.');
+  if (!output || disconnecting || leavingStation) throw Error('USB is disconnected.');
   if (writing) throw Error('USB output is busy; command was not queued.');
   const token = {};
   writing = token;
@@ -103,8 +174,13 @@ async function writeLive(value) {
     if (writing === token) writing = null;
   }
 }
+function clearHilDirections() {
+  for (const channel of pwmChannels) $('hil-dir' + channel).value = '0';
+}
 function resetSession() {
+  receiptSession++;
   hilOwned = 0; hilSeen = false; hilReportAt = null;
+  clearHilDirections();
   session = new Session();
   replayBoots = [];
   $('replay-boot').replaceChildren();
@@ -113,7 +189,7 @@ function resetSession() {
   recovered = false;
   lastDraw = '';
   lastRx = lastAdvance = null;
-  stopAck();
+  stopAck('Session changed');
 }
 function selectReplayBoot(index) {
   const selected = replayBoots[index];
@@ -315,16 +391,33 @@ function gnssIssue(record, snapshot, time) {
 }
 function renderPyro(latest, now) {
   const s = latest?.pyro_status;
-  const fresh = s && now >= s.ms && now - s.ms < 2000;
-  $('pyro-status').textContent = !fresh ? 'Deployment status unavailable or stale' :
-    (s.v.armed ? 'Armed' : 'Disarmed') + ' · feed ' + (s.v.supply_present ? 'present' : 'absent') +
-    ' · ADC age ' + s.v.sample_age_ms + ' ms' + (s.v.hardware_fault ? ' · hardware fault' : '');
+  const disconnected = mode === 'idle';
+  const source = disconnected ? 'Last USB report · ' : mode === 'replay' ? 'Recorded · ' : '';
+  const show = row => row && (disconnected || (now >= row.ms && now - row.ms < 2000));
+  let status = disconnected ? 'Disconnected · current deployment state unknown.' :
+                              source + 'Deployment status unavailable or stale';
+  if (show(s)) {
+    const v = s.v;
+    const armed = ['Disarmed', 'Armed'][v.armed] ?? 'Arming state unknown';
+    const feed = ['absent', 'present'][v.supply_present] ?? 'unknown';
+    const age = Number.isInteger(v.sample_age_ms) && v.sample_age_ms >= 0 ? v.sample_age_ms + ' ms' : 'unknown';
+    const fault = ['', ' · hardware fault'][v.hardware_fault] ?? ' · hardware fault status unknown';
+    status = (disconnected ? status + ' ' : '') + source + armed + ' · feed ' + feed + ' · ADC age ' + age + fault;
+  }
+  $('pyro-status').textContent = status;
   for (let n = 1; n <= 5; n++) {
     const r = latest?.['pyro' + n];
-    $('pyro-readback-' + n).textContent = r && now - r.ms < 2000 ?
-      (pyroModes[r.v.mode] || 'Unknown mode') + (r.v.mode === 2 ? ' at ' + r.v.altitude_mm / 1000 + ' m AGL' : '') +
+    const readback = $('pyro-readback-' + n);
+    if (!show(r)) {
+      readback.textContent = mode === 'live' ? 'Waiting for channel status' : 'Channel status unavailable';
+      continue;
+    }
+    const altitude = scaledScalar(r.v.altitude_mm, 1000);
+    const attempts = Number.isInteger(r.v.attempts) && r.v.attempts >= 0 && r.v.attempts <= 3 ? r.v.attempts : '—';
+    readback.textContent = source + (pyroModes[r.v.mode] || 'Unknown mode') +
+      (r.v.mode === 2 ? ' at ' + (altitude ?? '—') + ' m AGL' : '') +
       ' · ' + (continuityNames[r.v.continuity] || 'Unknown') + ' · ' + (pyroStages[r.v.stage] || 'Unknown') +
-      ' · ' + r.v.attempts + '/3 pulses' : 'Waiting for channel status';
+      ' · ' + attempts + '/3 pulses';
   }
 }
 function renderServoMount(boot, allowReference) {
@@ -355,47 +448,86 @@ function renderServoMount(boot, allowReference) {
   }
   return pulseLabels;
 }
+function renderHilStatus(s, enabled, fresh, own, pending) {
+  const reasons = ['not started', 'operator Stop', 'keepalive timeout', 'sensor fault', 'phase changed', 'reset'];
+  let state = 'State unavailable · incomplete or invalid HIL report';
+  if (enabled === true) state = s.ready ? 'Ready' : 'Aligning';
+  if (enabled === false) state = 'Inactive · ' + (reasons[s.stop_reason] || 'unknown stop reason');
+  let banner = '', status;
+  if (mode === 'replay') {
+    if (enabled) banner = 'Recorded HIL session';
+    status = 'Read-only replay · ' + (!s ? 'no HIL report at this position' :
+        (fresh ? 'recorded state · ' : 'report was stale at this replay position · last recorded state · ') + state);
+  } else if (mode !== 'live') {
+    if (enabled) banner = 'Last USB report showed an active HIL session';
+    status = mode === 'loading' ? 'Loading recording…' : 'Disconnected · current HIL state unknown.';
+    if (s) status += ' Last USB report · ' + state;
+  } else if (pending) {
+    banner = 'HIL start requested';
+    status = 'Awaiting device confirmation.';
+  } else if (!fresh) {
+    if (enabled) banner = 'Last report showed an active HIL session';
+    status = s ? 'HIL report stale · current state unknown.' : 'Waiting for a HIL report from the device.';
+  } else {
+    status = 'Device report · ' + state;
+    if (enabled) {
+      banner = 'HIL BENCH MODE · simulated ascending coast · real attitude / rate';
+      if (s.session > 0) banner += ' · deployment commands inhibited';
+      status += own ? ' · this station owns the session' : ' · no keepalive from this page';
+      status += Number.isInteger(s.lease_ms) && s.lease_ms >= 0 ? ' · lease ' + s.lease_ms + ' ms' : ' · lease unavailable';
+    }
+  }
+  $('hil-banner').hidden = !banner;
+  $('hil-banner').textContent = banner;
+  $('hil-status').textContent = status;
+}
 function renderHil(latest, time, now, live, phase, pwmLabels) {
   const r = latest?.hil_status, s = r?.v;
   const fresh = r && time >= r.ms && time - r.ms < 1500;
+  // Require both reported state bits before using a sample as active or inactive.
+  let enabled = null;
+  if (s?.enabled === 0 && s.ready === 0) enabled = false;
+  if (s?.enabled === 1 && (s.ready === 0 || s.ready === 1)) enabled = true;
   if (hilOwned && (phase !== 'calibration' || !live ||
       now - (hilSeen ? hilReportAt : hilStartedAt) >= 1500)) {
     hilOwned = 0; // A lost session requires an explicit new Start, never automatic resumption.
   }
-  const own = !!hilOwned && fresh && s.enabled && s.session === hilOwned;
+  const own = !!hilOwned && fresh && enabled && s.session === hilOwned;
   const busy = !!hilOwned || !!s?.enabled;
-  $('hil-banner').hidden = !busy;
-  $('hil-banner').textContent = (live ? 'HIL BENCH MODE' : 'Recorded HIL session') +
-      ' · simulated ascending coast · real attitude / rate · deployment inhibited' +
-      (!fresh ? ' · status stale; awaiting neutral confirmation' : '');
-  const reasons = ['not started', 'operator Stop', 'keepalive timeout', 'sensor fault', 'phase changed', 'reset'];
-  $('hil-status').textContent = !fresh ? 'HIL status unavailable or stale' :
-      s.enabled ? (s.ready ? 'Ready · ' : 'Aligning · hold the airframe still · ') +
-          (own ? 'this station owns the session' : 'no keepalive from this page') + ' · lease ' + s.lease_ms + ' ms' :
-          'Inactive · ' + (reasons[s.stop_reason] || 'unknown stop reason');
-  $('hil-readback').textContent = !r ? '' : s.speed_mm_s / 1000 + ' m/s · ' +
-      s.altitude_msl_mm / 1000 + ' m MSL · travel ±' + s.limit_mdeg / 1000 + '° · PWM3–6 signs ' +
-      [s.dir3, s.dir4, s.dir5, s.dir6].join(', ');
+  renderHilStatus(s, enabled, fresh, own, !!hilOwned && !hilSeen);
+  const showReadback = live || mode === 'replay';
+  const milli = value => scaledScalar(value, 1000) ?? '—';
+  $('hil-readback').textContent = !r || !showReadback ? '' : (live ? 'Last device report · ' : 'Recorded · ') +
+      milli(s.speed_mm_s) + ' m/s · ' + milli(s.altitude_msl_mm) + ' m MSL · travel ±' + milli(s.limit_mdeg) +
+      '° · PWM3–6 signs ' + [s.dir3, s.dir4, s.dir5, s.dir6].map(d => [-1, 0, 1].includes(d) ? d : '—').join(', ');
   const roll = latest?.roll_control, servo = latest?.servo_output;
   const models = ['OK', 'moment limited', 'model not ready', 'outside CFD domain', 'non-monotonic CFD branch', 'invalid model input'];
   const inhibitions = ['waiting for valid IMU', 'sample timing fault', 'invalid actuator configuration',
     'waiting for orientation reference', 'outside control speed/ascent envelope', 'CFD unavailable', 'invalid attitude'];
-  const pulses = servo && time >= servo.ms && time - servo.ms < 1000 ?
+  const pulses = showReadback && servo && time >= servo.ms && time - servo.ms < 1000 ?
       Array.from(pwmLabels, ([field, label]) => pulseReading(label, servo.v[field])).join(' · ') : '';
-  const deg = value => (value * 180 / Math.PI / 1e6).toFixed(2);
-  $('hil-control').textContent = fresh && s.enabled && roll && time - roll.ms < 1000 ?
-      (roll.v.active ? 'Controlling' : 'Neutral') + ' · error ' + deg(roll.v.error_urad) +
+  const deg = value => {
+    const radians = scaledScalar(value, 1e6);
+    return radians === null ? '—' : (radians * 180 / Math.PI).toFixed(2);
+  };
+  const rollState = ['Neutral', 'Controlling'][roll?.v.active] || 'Control state unavailable';
+  $('hil-control').textContent = showReadback && fresh && enabled &&
+      roll && time >= roll.ms && time - roll.ms < 1000 ?
+      (live ? '' : 'Recorded · ') + rollState + ' · error ' + deg(roll.v.error_urad) +
       '° · roll rate ' + deg(roll.v.rate_urad_s) + '°/s · raw fin demand ' + deg(roll.v.fin_urad) +
-      '° · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated ? ' · travel / moment limited' : '') +
+      '° · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated === 1 ? ' · travel / moment limited' : '') +
       (roll.v.inhibit ? ' · ' + inhibitions.filter((_,bit) => roll.v.inhibit & (1 << bit)).join(', ') : '') +
       (pulses ? ' · ' + pulses : '') : pulses;
   if (own && writer && !writing && !disconnecting && now - hilLastPing >= 500) {
     hilLastPing = now;
-    const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
+    const id = requestId();
     writeLive(new TextEncoder().encode(frame(`C1,${id},HIL_PING,${hilOwned}`))).catch(() => { hilOwned = 0; });
   }
-  for (const id of ['hil-limit', 'hil-dir3', 'hil-dir4', 'hil-dir5', 'hil-dir6']) $(id).disabled = busy;
-  return {busy, own, fresh};
+  const replay = mode === 'replay' || mode === 'loading';
+  $('hil-speed').disabled = $('hil-altitude').disabled = replay;
+  $('hil-limit').disabled = busy || replay;
+  for (const channel of pwmChannels) $('hil-dir' + channel).disabled = !live || busy;
+  return {busy, own, fresh, enabled, inactive: fresh && enabled === false};
 }
 function render(force = false) {
   const snap = view(), live = mode === 'live', now = performance.now();
@@ -485,9 +617,37 @@ function render(force = false) {
                               phase === 'calibration' || (cmd === 'TIME' && phase === 'on-pad'));
     if (hil.busy && !['HIL_SET', 'HIL_REF', 'TIME', 'PING', 'BEEP', 'CAM'].includes(cmd)) btn.disabled = true;
     if (cmd === 'HIL_START') {
-      const s = snap?.latest.pyro_status;
-      btn.disabled ||= !hil.fresh || hil.busy || !s || t - s.ms >= 2000 || !!s.v.armed || !!s.v.active_mask;
+      const pyro = snap?.latest.pyro_status;
+      const disarmedAndIdle = pyro && t >= pyro.ms && t - pyro.ms < 2000 &&
+          pyro.v.armed === 0 && pyro.v.active_mask === 0;
+      btn.disabled ||= hil.busy || !hil.inactive || !disarmedAndIdle;
+      let reason = '';
+      if (btn.disabled) {
+        if (!live) reason = mode === 'replay' || mode === 'loading'
+            ? 'Live HITL is unavailable during CSV review.'
+            : 'Live HITL is unavailable while disconnected.';
+        else if (!writer) reason = 'Start unavailable. USB output is disconnected.';
+        else if (!snap) reason = bridge
+            ? 'Start unavailable. Ground bridge status received. Waiting for flight-computer telemetry.'
+            : 'Start unavailable. Waiting for flight-computer telemetry.';
+        else if (elapsed > 6000) reason = 'Start unavailable. Flight-computer telemetry is stale.';
+        else if (phase !== 'calibration') reason = 'Start unavailable in the reported flight phase (' + phase + ').';
+        else if (ack) reason = 'Start unavailable while request #' + ack.id + ' is pending.';
+        else if (!snap.latest.hil_status) reason = 'Start unavailable. No HITL status report has arrived.';
+        else if (!hil.fresh) reason = 'Start unavailable. The last HITL status report is stale.';
+        else if (hil.enabled === null) reason = 'Start unavailable. The reported HITL state is incomplete or inconsistent.';
+        else if (hil.busy) reason = hil.enabled ? 'Start unavailable. The flight computer reports an active HITL session.' :
+            'Start unavailable. A previous start request is awaiting device confirmation.';
+        else if (!pyro) reason = 'Start unavailable. Deployment status has not arrived.';
+        else if (t < pyro.ms || t - pyro.ms >= 2000) reason = 'Start unavailable. Deployment status is stale or has an inconsistent timestamp.';
+        else if (!disarmedAndIdle) reason = 'Start unavailable. Deployment status does not confirm a disarmed, idle system.';
+        else reason = 'Start unavailable on the current connection.';
+      }
+      btn.title = reason;
+      if ($('hil-availability').textContent !== reason) $('hil-availability').textContent = reason;
+      $('hil-availability').hidden = !reason;
     }
+    if (cmd === 'SENSOR_CHECK') $('check-sensor').disabled = btn.disabled;
     if (cmd === 'HIL_SET' || cmd === 'HIL_REF') btn.disabled ||= !hil.own;
     if (cmd.startsWith('PYRO_')) {
       const s = snap?.latest.pyro_status, ch = snap?.latest['pyro' + btn.dataset.channel];
@@ -557,8 +717,10 @@ function handleLine(line) {
         lastAdvance = lastRx;
       if (generation !== session.generation) {
         hilOwned = 0; hilSeen = false; hilReportAt = null;
+        clearHilDirections();
         recovered = false;
-        stopAck();
+        receiptSession++;
+        stopAck('Recorder restarted');
         message('Recorder restarted.');
       }
       if (r.kind === 'hil_status' && session.latest.hil_status === r) {
@@ -573,9 +735,12 @@ function handleLine(line) {
   }
   if (payload.startsWith('A1,')) {
     const parts = payload.split(',');
-    if (ack && parts.length === 3 && Number(parts[1]) === ack.id) {
+    if (parts.length !== 3 || !/^[1-9]\d{0,9}$/.test(parts[1]) || !/^[A-Z][A-Z0-9_]{0,39}$/.test(parts[2])) return;
+    recordTestReply(Number(parts[1]), parts[2]);
+    if (ack && Number(parts[1]) === ack.id) {
+      const hilFailure = ack.command.startsWith('HIL_') && !['OK', 'QUEUED'].includes(parts[2]);
       message(ack.command === 'PING' && parts[2] === 'OK' ?
-          'Radio round trip confirmed' : ack.command + ' · ' + parts[2]);
+          'Radio round trip confirmed' : ack.command + ' · ' + parts[2], hilFailure);
       if (ack.command === 'RECOVER' && parts[2] === 'OK')
         recovered = true;
       if (ack.command === 'HIL_START' && parts[2] !== 'QUEUED') hilOwned = 0;
@@ -589,14 +754,32 @@ function closePort() {
     closingPort = tearDownPort().finally(() => { closingPort = null; });
   return closingPort;
 }
+async function leaveStation() {
+  leavingStation = true;
+  loadToken++;
+  stopAck('Leaving dashboard');
+  hilOwned = 0;
+  $('connect').disabled = $('file').disabled = true;
+  if (openingPort) await openingPort.catch(() => {});
+  if (port || closingPort) await closePort();
+}
+$('enter-simulator').onclick = async () => {
+  if (leavingStation) return;
+  $('enter-simulator').disabled = true;
+  $('enter-simulator').textContent = 'Opening simulator…';
+  await leaveStation();
+  window.location.assign('simulator.html');
+};
 async function tearDownPort() {
   disconnecting = true;
+  receiptSession++;
   hilOwned = 0;
+  clearHilDirections();
   const closing = port;
   const output = writer;
   writer = null;
   mode = 'idle';
-  stopAck();
+  stopAck('Disconnected');
   render();
   // Abort the output stream to discard buffered commands before releasing it.
   // Start this before read cancellation so no queued keepalive survives teardown.
@@ -682,6 +865,7 @@ async function listen(active) {
   }
 }
 $('connect').onclick = async () => {
+  if (leavingStation) return;
   if (port) {
     await closePort();
     return;
@@ -693,8 +877,14 @@ $('connect').onclick = async () => {
   $('connect').disabled = true;
   try {
     const chosen = await navigator.serial.requestPort();
-    await chosen.open({baudRate: 115200});
+    if (leavingStation) return;
+    openingPort = chosen.open({baudRate: 115200});
+    await openingPort;
     port = chosen;
+    if (leavingStation) {
+      await closePort();
+      return;
+    }
     loadToken++;
     resetSession();
     mode = 'live';
@@ -714,13 +904,14 @@ $('connect').onclick = async () => {
     if (port)
       await closePort();
   } finally {
-    $('connect').disabled = false;
+    openingPort = null;
+    $('connect').disabled = leavingStation;
   }
 };
 $('file').onchange = async e => {
   const file = e.target.files[0];
   e.target.value = '';
-  if (!file)
+  if (!file || leavingStation)
     return;
   const token = ++loadToken;
   if (port)
@@ -831,7 +1022,7 @@ async function send(btn) {
   const emergency = ['PYRO_DISARM', 'HIL_STOP'].includes(btn.dataset.cmd);
   if (!writer || btn.disabled || (ack && !emergency))
     return;
-  if (emergency) stopAck();
+  if (emergency) stopAck('Another request took priority');
   let command = btn.dataset.cmd, parts = [command];
   const number = (id, min, max, scale = 1) => {
     const f = $(id), v = Number(f.value);
@@ -839,11 +1030,16 @@ async function send(btn) {
     return Math.round(v * scale);
   };
   try {
+    if (command === 'SENSOR_CHECK') {
+      const sensor = Number($('check-sensor').value);
+      if (!Number.isInteger(sensor) || sensor < 1 || sensor >= deviceNames.length) throw Error('Select a listed sensor.');
+      parts.push(sensor);
+    }
     if (command === 'HIL_START') {
       parts.push(number('hil-speed',0,320,1000), number('hil-altitude',0,2200,1000), number('hil-limit',0.1,30,1000));
       for (const n of [3,4,5,6]) {
         const direction = number('hil-dir'+n,-1,1);
-        if (Math.abs(direction) !== 1) throw Error('Choose the measured positive-roll direction for PWM' + n);
+        if (Math.abs(direction) !== 1) throw Error('Start was not sent. The direction for PWM' + n + ' is unset.');
         parts.push(direction);
       }
     }
@@ -857,7 +1053,7 @@ async function send(btn) {
       parts.push(Number(n), number('pyro-mode-' + n,0,3), number('pyro-alt-' + n,0,2200,1000));
     }
     if (command === 'PYRO_FIRE') parts.push(Number(btn.dataset.channel));
-  } catch (e) { message(e.message); return; }
+  } catch (e) { message(e.message, command.startsWith('HIL_')); return; }
   if (command === 'CAM') parts.push($('camera-action').value);
   if (command === 'TIME')
     parts.push(Date.now());
@@ -869,18 +1065,19 @@ async function send(btn) {
       return;
     parts.push(field.valueAsNumber);
   }
-  const id = crypto.getRandomValues(new Uint32Array(1))[0] % 2147483646 + 1;
+  const id = requestId();
   if (command === 'HIL_START') { hilOwned = id; hilStartedAt = performance.now(); hilSeen = false; hilLastPing = 0; }
   if (command === 'HIL_STOP') hilOwned = 0;
   const value = new TextEncoder().encode(frame(['C1', id, ...parts].join(',')));
   ack = {
     id,
     command,
+    receipt: trackTest(id, command, parts),
     timer: setTimeout(
         () => {
           if (command === 'HIL_START') hilOwned = 0;
-          message(command + ' · acknowledgement timed out');
-          stopAck();
+          message(command + ' · acknowledgement timed out', command.startsWith('HIL_'));
+          stopAck('Reply timed out');
           render();
         },
         3500)
@@ -899,8 +1096,8 @@ async function send(btn) {
   } catch (err) {
     if (ack?.id === id) {
       if (command === 'HIL_START') hilOwned = 0;
-      message(err.message);
-      stopAck();
+      message(err.message, command.startsWith('HIL_'));
+      stopAck('USB write failed');
       render();
     }
   }
@@ -921,5 +1118,9 @@ $('replay-boot').onchange = () => {
 };
 $('series').onchange = () => render(true);
 window.addEventListener('resize', () => render(true));
+window.addEventListener('pagehide', () => { void leaveStation(); });
+window.addEventListener('pageshow', event => {
+  if (event.persisted) window.location.reload();
+});
 setInterval(() => render(), 500);
 render(true);

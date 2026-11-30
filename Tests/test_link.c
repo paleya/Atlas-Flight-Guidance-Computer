@@ -1,5 +1,6 @@
 /* Exercise each shipping radio role with memory-backed serial ports and recorder services. */
 #include "bridge.h"
+#include "commands.h"
 #include "frame.h"
 #include "link.h"
 #include "recorder.h"
@@ -383,6 +384,75 @@ static void recorder_link(void) {
     poll(13000);
     CHECK(!strcmp(cable[PORT_USB].output,"A1,502,QUEUED") && beeps==before+1);
 }
+
+static void expect_sensor_reply(unsigned id, unsigned device, const char *result) {
+    char request[64], answer[72];
+    snprintf(request, sizeof request, "C1,%u,SENSOR_CHECK,%u", id, device);
+    snprintf(answer, sizeof answer, "A1,%u,%s", id, result);
+    feed(PORT_RADIO, request);
+    poll(tick + 1);
+    CHECK(!strcmp(cable[PORT_RADIO].output, answer));
+}
+
+static void sensor_queries(void) {
+    const char *invalid[] = {"C1,1,SENSOR_CHECK", "C1,1,SENSOR_CHECK,0", "C1,1,SENSOR_CHECK,8",
+                             "C1,1,SENSOR_CHECK,-1", "C1,1,SENSOR_CHECK,1,2", "C1,1,SENSOR_CHECK,1a"};
+    Command command;
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) CHECK(!command_parse(invalid[i], &command));
+
+    if (ATLAS_GROUND) {
+        feed(PORT_USB, "C1,44,SENSOR_CHECK,7");
+        poll(1);
+        CHECK(!strcmp(cable[PORT_RADIO].output, "C1,44,SENSOR_CHECK,7") && !cable[PORT_USB].output[0]);
+        feed(PORT_RADIO, "A1,44,SENSOR_SAMPLE");
+        poll(2);
+        CHECK(!strcmp(cable[PORT_USB].output, "A1,44,SENSOR_SAMPLE") && mirrored == 0);
+        return;
+    }
+
+    feed(PORT_RADIO, "C1,99,BEEP,4800,150");
+    poll(1);
+    CHECK(beeps == 1);
+    Record samples[] = {
+        {.kind = IMU, .value = {[4] = 2049}},
+        {.kind = HIGH_G, .value = {20}},
+        {.kind = MAGNETIC, .value = {130000, 130000, 130000}},
+        {.kind = PRESSURE, .value = {[2] = 101325, [6] = 1}},
+        {.kind = BNO_ROTATION, .value = {16384, 0, 0, 0, 3}},
+        {.kind = GNSS, .pvt = {[20] = 3, [21] = 1}},
+        {.kind = ADC_RAW}
+    };
+    for (unsigned i = 0; i < sizeof samples / sizeof samples[0]; i++) {
+        unsigned device = i + 1;
+        expect_sensor_reply(100 + i, device, "SENSOR_NO_SAMPLE");
+        publish(&samples[i]);
+        const char *expected = device == DEV_ADC ? "SENSOR_SAMPLE" : "SENSOR_OK";
+        expect_sensor_reply(110 + i, device, expected);
+        latest[samples[i].kind].sequence = 0;
+        expect_sensor_reply(110 + i, device, expected); /* Repeat returns the original observation. */
+    }
+    expect_sensor_reply(110, DEV_MS, "ID_CONFLICT");
+    expect_sensor_reply(99, DEV_MS, "ID_CONFLICT");
+    feed(PORT_RADIO, "C1,99,BEEP,4800,150");
+    poll(tick + 1);
+    CHECK(!strcmp(cable[PORT_RADIO].output, "A1,99,QUEUED") && beeps == 1);
+    Record bad = {.kind = PRESSURE};
+    publish(&bad);
+    expect_sensor_reply(130, DEV_MS, "SENSOR_CHECK_READING");
+    tick += 2001;
+    expect_sensor_reply(131, DEV_MS, "SENSOR_STALE");
+    latest[PRESSURE].uptime_ms = tick + 100;
+    expect_sensor_reply(132, DEV_MS, "SENSOR_STALE");
+    hil_active = true;
+    expect_sensor_reply(133, DEV_MS, "HIL_ACTIVE");
+    hil_active = false;
+    phase = ON_PAD;
+    expect_sensor_reply(134, DEV_MS, "STATE");
+    phase = RECOVERED;
+    feed(PORT_RADIO, "C1,135,SENSOR_CHECK,4");
+    poll(tick + 1);
+    CHECK(!cable[PORT_RADIO].output[0]);
+}
 static void camera_info(const uint8_t *response, size_t length) {
     Cable *cam = &cable[PORT_CAMERA];
     CHECK(cam->index == cam->length && length < sizeof cam->input);
@@ -716,6 +786,7 @@ static void outage_telemetry(void) {
     CHECK(!cable[PORT_RADIO].output[0] && !cable[PORT_USB].output[0]);
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "sensor-queries")) { sensor_queries(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "usb-dfu")) { usb_dfu(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "outage")) { outage_telemetry(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "receive-boundaries")) { receive_boundaries(); return 0; }

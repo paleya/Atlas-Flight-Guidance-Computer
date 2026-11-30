@@ -71,6 +71,23 @@ header {
   background: #f5bf74;
 }
 
+.head .simulator-toggle {
+  min-height: 44px;
+  padding: 9px 22px;
+  border: 1px solid #f7ca72;
+  background: #ffe1a1;
+  color: #392709;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.head .simulator-toggle:hover { background: #fff0ca; }
+.head .simulator-toggle:focus-visible { outline: 3px solid white; outline-offset: 2px; }
+@media (max-width: 580px) {
+  .head { height: auto; min-height: 59px; flex-wrap: wrap; gap: 8px 12px; padding-block: 10px; }
+  .head .simulator-toggle { width: 100%; }
+}
+
 .session-title {
   display: flex;
   align-items: center;
@@ -490,4 +507,7 @@ footer {
 }
 /* HIL is deliberately distinct from live flight navigation. */
 .hil-panel { grid-column: 1 / -1; }
+.test-receipts { grid-column: 1 / -1; }
+.test-receipts .scroll { max-height: 19rem; }
+.test-receipts td:last-child { white-space: normal; }
 .hil-banner { padding: 14px 18px; margin: 12px 0; border: 1px solid #c89738; background: #fff4d6; color: #59400d; border-radius: 8px; }

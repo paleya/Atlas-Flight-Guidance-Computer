@@ -1,5 +1,6 @@
 #include "commands.h"
 #include "camera.h"
+#include "record.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -82,6 +83,10 @@ bool command_parse(const char *p, Command *out) {
         action = CMD_PAD;
     } else if (!strcmp(p, "ZERO")) {
         action = CMD_ZERO;
+    } else if (!strncmp(p, "SENSOR_CHECK,", 13)) {
+        action = CMD_SENSOR_CHECK;
+        p += 13;
+        if (!number(&p, DEV_ADC, &value) || value < DEV_LSM || *p) return false;
     } else if (!strcmp(p, "SETUP")) {
         action = CMD_SETUP;
     } else if (!strcmp(p, "PING")) {

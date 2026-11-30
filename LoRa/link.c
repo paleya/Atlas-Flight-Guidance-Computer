@@ -12,6 +12,7 @@
 #include "roll_flight.h"
 #include "pyro_service.h"
 #include "hil.h"
+#include "sensor_query.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +32,12 @@ static ModemStatusReader modem;
 /* Frequent HIL keepalives must not evict the replies that prevent a delayed
  * START, servo request or deployment command from running twice. */
 static Reply remembered[2][2][8];
+/* Keep the most recent diagnostic reply per device and source port. Polling
+ * sensors cannot evict an operator request or keepalive from its replay cache. */
+static struct {
+    uint32_t id;
+    const char *result;
+} sensor_replies[2][DEV_ADC];
 static unsigned next_reply[2][2], cursor[2];
 static uint32_t last_sent[2][KIND_COUNT], last_at[2][KIND_COUNT], lost_tx[2];
 static char encoded[LINE_CAPACITY], data[LINE_CAPACITY];
@@ -117,6 +124,11 @@ static const char *apply(const Command *c, Port p) {
     case CMD_SETUP:
         request_sensor_setup();
         return "QUEUED";
+    case CMD_SENSOR_CHECK: {
+        Record sample;
+        bool found = read_latest(sensor_query_kind((Device)c->value), &sample);
+        return sensor_query_result(found ? &sample : NULL, uptime_ms());
+    }
     case CMD_BEEP:
         buzzer_request((unsigned)c->value, c->duration);
         return "QUEUED";
@@ -125,6 +137,11 @@ static const char *apply(const Command *c, Port p) {
     default:
         return "STATE";
     }
+}
+static void queue_result(Port p, uint32_t id, const char *result) {
+    char answer[72];
+    snprintf(answer, sizeof answer, "A1,%" PRIu32 ",%s", id, result);
+    queue_frame(p, answer);
 }
 static void vehicle_command(Port p, const char *payload) {
     static uint32_t recovery_id;
@@ -145,10 +162,22 @@ static void vehicle_command(Port p, const char *payload) {
         if (!strcmp(payload, r->request)) {
             queue_frame(p, r->answer);
         } else {
-            char err[48];
-            snprintf(err, sizeof err, "A1,%" PRIu32 ",ID_CONFLICT", c.id);
-            queue_frame(p, err);
+            queue_result(p, c.id, "ID_CONFLICT");
         }
+        return;
+    }
+    for (unsigned device = DEV_LSM; device <= DEV_ADC; device++) {
+        if (sensor_replies[i][device-1].id != c.id) continue;
+        bool same = c.action == CMD_SENSOR_CHECK && c.value == device;
+        queue_result(p, c.id, same ? sensor_replies[i][device-1].result : "ID_CONFLICT");
+        return;
+    }
+    if (c.action == CMD_SENSOR_CHECK) {
+        unsigned slot = (unsigned)c.value - 1;
+        const char *result = apply(&c, p);
+        sensor_replies[i][slot].id = c.id;
+        sensor_replies[i][slot].result = result;
+        queue_result(p, c.id, result);
         return;
     }
     Reply *r = &remembered[i][group][next_reply[i][group]++ % 8];

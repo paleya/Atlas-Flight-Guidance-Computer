@@ -190,6 +190,8 @@ The selected COM port disappears and the board reappears as STM32 DFU. Select it
 
 The ground bridge forwards validated command frames to the recorder. The recorder enforces phase, port and numeric bounds. The last eight requests per input port are remembered for duplicate suppression. The laptop retries an unanswered `PAD` or `RECOVER` once with the original request ID. A timeout after the retry leaves delivery unknown. A repeated successful recovery request can retrieve its acknowledgement after location transmission has stopped.
 
+The recorder remembers the last individual sensor query separately for each sensor and input port. Repeating that ID returns the original result. `SENSOR_OK` means the cached sample passed its plausibility check. `SENSOR_CHECK_READING` flags a reading for inspection. `SENSOR_NO_SAMPLE` and `SENSOR_STALE` distinguish absent and out-of-date data. `SENSOR_SAMPLE` confirms a fresh ADC sample. All five are recorder replies to a specific request, including the ones that report a problem. A transport-level `EXPIRED` can originate at either end and leaves recorder receipt unconfirmed.
+
 | Phase | Vehicle telemetry | Accepted commands |
 | --- | --- | --- |
 | Calibration | Latest raw groups, GNSS, ADC/rails/continuity, sensor/rail checks, camera, estimates, servo commands, pyro status, clock and link diagnostics | `TIME`, `SETUP`, `ZERO`, `REF`, `BEEP`, `CAM`, `SERVO`, `INITIAL`, `PYRO_CFG`, `PYRO_ARM`, `PYRO_FIRE`, `PYRO_DISARM`; radio-only `PING` and `PAD`. Pad entry needs three valid pressure readings and a fresh latest sample. |
@@ -204,6 +206,7 @@ Additional command arguments (integers on the wire):
 
 | Command | Contract |
 | --- | --- |
+| `SENSOR_CHECK,device` | Read the latest cached sample for one device during Calibration. Device IDs 1–7 select LSM6DSV16B, ADXL375, MMC5983MA, MS5611, BNO085, NEO-M9N, and ADC respectively. The reply carries the original request ID. |
 | `SERVO,pcb,millidegrees,milliseconds` | PCB 3..6, horn angle −30000..30000, duration 1..2000; Calibration or Landed only. Returns `QUEUED`. |
 | `INITIAL,pn,pe,pd,vn,ve,vd` | NED position in mm (±100000000) and velocity in mm/s (±500000). Applied after the next On-Pad alignment; does not redefine GNSS origin. |
 | `PYRO_CFG,channel,mode,altitude_mm` | Channel 1..5, mode 0..3 above, altitude 0..2200000. Calibration and disarmed only; configuration resets that channel's attempt state. |

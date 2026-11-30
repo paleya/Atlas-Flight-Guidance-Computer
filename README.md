@@ -6,6 +6,8 @@ Atlas records sensor data on a flight computer and displays it on a laptop. Two 
 
 From the repository root, start the dashboard with Python 3.10 or newer. On Windows, double-clicking [Ground Station/Start.cmd](<Ground Station/Start.cmd>) also starts it.
 
+Choose **Enter simulator** at the top of the dashboard for direct access to simulated HITL, individual servos, sensor inputs, and calibration. The amber simulator runs without either board. [Simulator controls](<Ground Station/README.md#software-simulator>)
+
 ```sh
 python "Ground Station/serve.py"
 ```

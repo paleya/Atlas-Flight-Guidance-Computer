@@ -2,7 +2,7 @@
 #include "stationary.h"
 
 SensorCheck calibration_check(const Record *r, uint64_t now) {
-    if (!r || r->uptime_ms > now || now - r->uptime_ms > 2000) return CHECK_WAITING;
+    if (!r || r->uptime_ms > now || now - r->uptime_ms > SENSOR_CHECK_MAX_AGE_MS) return CHECK_WAITING;
     const int32_t *v = r->value;
     bool plausible;
     switch (r->kind) {
