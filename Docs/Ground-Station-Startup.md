@@ -173,7 +173,7 @@ The current release retains roll-direction, model-domain and flight-eligibility 
 
 ### Data and shutdown
 
-The plots label GNSS altitude as MSL and ESKF/barometric altitude as AGL. Positive NED down is downward; AGL is minus estimated down. Raw body displays use MARC's Y-longitudinal axes, while the onboard quaternion uses X-nose axes. Do not compare those components without the documented frame conversion.
+GNSS altitude is measured above mean sea level. The onboard estimate gives height above the pad as minus the estimated Down position. Barometric height is relative to the recorder's pressure reference, which can be set independently of the pad. Raw body displays use MARC's Y-longitudinal axes, while the onboard quaternion uses X-nose axes. Compare components after converting them into the same frame.
 
 On landing, monitor the latest valid position's timestamp/age rather than assuming repeated coordinates are fresh. Require flight SD **finalized=1** before removing its power. After retrieval, choose **Mark recovered**, require acknowledgement and verify the camera-stop result. Stopped location transmission is expected afterward; the ground bridge can remain connected.
 

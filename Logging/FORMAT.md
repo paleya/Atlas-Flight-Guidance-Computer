@@ -1,5 +1,7 @@
 # Recorder data and radio protocol
 
+Start with the [six-column CSV contract](#csv-contract) when reading an unfamiliar file. For a worked example, follow a pressure row through [firmware publication and storage](../Core/README.md#follow-one-pressure-observation) and [browser replay](<../Ground Station/README.md#follow-a-pressure-reading>). The [estimation guide](<../State Estimation/README.md>) identifies the separate CSV layouts written by the offline exporter.
+
 ## Resilience additions (22 November 2026)
 
 `boot` retains schema 1 and adds `reset_flags`: the STM32 RCC RSR register

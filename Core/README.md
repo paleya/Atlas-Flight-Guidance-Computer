@@ -1,0 +1,38 @@
+# Firmware source guide
+
+The recorder and ground bridge are two builds of the same STM32H743 application. The recorder gathers measurements and keeps an SD archive. The ground bridge receives selected telemetry from the recorder, forwards it to the laptop and can keep an SD copy of received rows. The browser and the postflight Python program run on the laptop.
+
+## Where execution starts
+
+1. The reset handler transfers control to `main`. There, board code initializes the peripherals and kernel, calls `MX_FREERTOS_Init`, then starts the scheduler. [Startup assembly](Board/startup_stm32h743xx.s) · [Board main](Board/Core/Src/main.c)
+2. `MX_FREERTOS_Init` calls `app_init` to set up shared application state, then creates the threads for both roles. Its `osThreadNew` calls show which function each thread runs. The default thread calls `app_supervisor`. [Thread registration](Board/Core/Src/freertos.c) · [Runtime](runtime.c)
+3. The build sets `ATLAS_GROUND` to 0 for the recorder and 1 for the ground bridge. The acquisition threads still check in with the supervisor on the ground board, while the radio and storage threads do the bridge work. The recorder role is called `recorder` in the build tree and `flight` in release packages. [Application source list and role switch](application.cmake) · [Build and package names](../Tools/README.md)
+
+## Follow one pressure observation
+
+Start with sequence **14** in the [synthetic recording](../Tests/synthetic-bench.csv). The row identifies the source as `ms5611`, reports `pressure_pa=101325`, and has an empty `utc_ms`. You can trace those three facts independently.
+
+| Question | Owner and handoff |
+| --- | --- |
+| Where does the pressure value come from? | The environment task schedules the MS5611 on the shared I²C bus. Its driver passes the raw conversions and stored calibration words to the compensation code. It gives `publish_pressure` a record containing the raw readings, compensated pressure and temperature. [Task](../Sensors/environment.c) · [Driver](../Sensors/ms5611.c) · [Pressure conversion](../Sensors/ms5611_math.c) |
+| Who adds time and sequence? | `publish_pressure` adds the pressure reference, relative height and validity fields. The common `publish` assigns a sequence, uptime, phase and, once a UTC anchor exists, wall-clock time. The 500 ms in this row is the recorder's uptime at publication. Some other record kinds also carry a sensor capture time or receiver time. [Publisher](runtime.c) · [Uptime clock](../Helpers/boot_clock.h) |
+| Where does a field get its name? | For pressure and most other kinds, producers fill a record's numeric slots. `Kind` identifies their layout, and `record_csv` uses the schema entry to write names such as `pressure_pa`. GNSS takes a separate path through the formatter and carries its receiver payload. The file has six CSV columns. Space-separated measurements share the last column. [Record type and header](record.h) · [Schema and formatter](record.c) |
+| How does it reach a file? | `publish` copies eligible records into a bounded history queue. The storage task drains that queue, formats rows, and gives them to the journal. The journal batches rows for FatFs and advances its confirmed row and byte counts after a successful sync. A retry can leave matching rows in consecutive files. [Storage task](../Logging/storage.c) · [Journal](../Logging/journal.c) · [File and retry semantics](../Logging/FORMAT.md#storage-behavior) |
+| What reaches the laptop? | The runtime also keeps a latest-value table by kind. The link task selects telemetry from that table at its own cadence. The bridge forwards received data to USB and offers a copy to its mirror writer. A sequence gap on the ground can arise from telemetry selection alone. Use the recorder file and its health counters to investigate archive loss. [Link](../LoRa/link.c) · [Bridge](<../Ground Station/bridge.c>) · [Continue from CSV to chart](<../Ground Station/README.md#follow-a-pressure-reading>) |
+
+## Find the owner of a change
+
+| Area | First places to read |
+| --- | --- |
+| Board configuration and libraries | [Atlas.ioc](Board/Atlas.ioc) holds CubeMX configuration. `Board/Core` contains generated initialization plus Atlas hooks, `Board/Drivers` contains CMSIS and ST's hardware abstraction layer, `Board/Middlewares` carries FreeRTOS and the USB stack, and `Board/USB_DEVICE` connects that stack to the application. Check the hooks and the board-local build file when reviewing regenerated code. [Board integration](BOARD.md) · [Board CMake](Board/CMakeLists.txt) |
+| Sensor acquisition | [motion.c](../Sensors/motion.c) owns the primary inertial, high-g and magnetic sensor reads. [environment.c](../Sensors/environment.c) owns pressure and the BNO085 sensor hub. [neo_m9n.c](../Sensors/neo_m9n.c) owns satellite-receiver input and pulse-per-second timing. Chip-named files implement the individual drivers. The BNO085 adapter wraps the bundled CEVA SH-2 library. [Sensor interfaces](../Sensors/devices.h) · [BNO085 adapter](../Sensors/BNO085/atlas_bno085.c) |
+| Runtime and board I/O | [recorder.h](recorder.h) exposes application services without peripheral handles. [runtime.h](runtime.h) connects tasks to the board and operating system. `Interface/` contains serial transport, ADC measurements, rail checks, camera, sounder and board-output services. `Helpers/` holds shared register, clock and pressure helpers. Its [generate_cfd.py](../Helpers/generate_cfd.py) is a desktop source generator for the checked-in coefficient table. [Serial ports](../Interface/serial.h) · [ADC acquisition](../Interface/analog.c) |
+| Storage and radio | The storage task owns the open file. [sd_disk.c](../Logging/sd_disk.c) implements FatFs' disk I/O on the board. `LoRa/` is the historical directory name for the RFD900x serial link. Its frame codec checks messages, the link loop handles traffic and the ground role calls the bridge. [Frame codec](../LoRa/frame.c) · [Data format](../Logging/FORMAT.md) |
+| Estimation, phase and control | `State Estimation/` owns onboard navigation and the separate offline analysis programs. `Flight State Control/` owns phase and deployment state. `Control Algorithm/` owns the roll model, controller and servo services. The [estimation guide](<../State Estimation/README.md>) identifies which program produced a recorded or reconstructed value. The [task table](BOARD.md#kernel-and-timing) identifies the runtime owners. |
+| Fault handling and firmware maintenance | [fault.c](fault.c) handles output shutdown on fatal faults. [dfu.c](dfu.c) handles the restart request for the board bootloader. The laptop-side package and maintenance programs are described in the [tools guide](../Tools/README.md). |
+
+## Review a recorded-field change
+
+For a change to a logged measurement, compare the producer's numeric slot with its name and units in `record.c`. Then check which consumers read it. The browser parses recorder and mirror rows. The Python exporter reads specific pressure and GNSS fields. Older recordings can omit newer fields, and the browser may receive a smaller set of readings than the card contains. The [CSV contract](../Logging/FORMAT.md#csv-contract) and [coordinate reference](../Docs/Coordinate-Frames.md) document those assumptions.
+
+The [sensor service tests](../Tests/test_sensor_services.c) exercise the shared pressure and sensor-hub bus. The [recorder capture test](../Tests/test_recorder_capture.c) follows synthetic SPI sensor registers through real formatting and FatFs readback. The [test guide](../Tests/README.md) shows how to select the corresponding host suites for storage, browser replay and Python export.
