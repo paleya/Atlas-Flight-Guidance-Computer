@@ -40,6 +40,10 @@ Prepare a meter, current-limited bench supply appropriate to the documented 4S L
 
 ## 2. Install using factory USB DFU
 
+On a flight computer running this firmware, leave BOOT0 low and send `@U1,DFU,FLIGHT*A4D9` followed by LF on its own COM port. After the verified DFU write, cycle main power once with USB connected. [USB request and transfer procedure](../Logging/FORMAT.md#local-usb-firmware-update)
+
+For initial installation or recovery using BOOT0, follow these steps.
+
 The following applies to the documented Rev. 0.1 board. Confirm the physical revision first. J1 pin 2 is VIN_RAW and pin 1 is ground; TP2 is ground. TP4 is the PWM supply, TP5 is 3V3_SYS, TP6 is 3V3_AUX and TP7 is 5V_SYS. Verify the main supply and regulated rails before attaching external loads. Nominal servo power is 8.4 V; assess tolerance and overshoot before connecting KST servos.
 
 **Resolve the USB drawing discrepancy:** the reference schematic and manufacturing attributes disagree about D+/D-. With all power removed, verify J2 A6/B6 reaches MCU PA12 (D+) and A7/B7 reaches PA11 (D-), through the protection device. Firmware cannot swap these PHY pins. If the actual wiring differs, use SWD and resolve the board issue before USB commissioning.

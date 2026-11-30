@@ -14,7 +14,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "USB line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 USBD_DescriptorsTypeDef FS_Desc;
 USBD_ClassTypeDef USBD_CDC;
-static bool powered, lose_power, prepared, registered, attached, irq_enabled;
+static bool powered, lose_power, prepared, registered, attached, irq_enabled, requested_disconnect;
 static unsigned inits, starts, deinits;
 
 void serial_usb_reset(void) {}
@@ -69,7 +69,7 @@ USBD_StatusTypeDef USBD_Start(USBD_HandleTypeDef *handle) {
     return USBD_OK;
 }
 USBD_StatusTypeDef USBD_DeInit(USBD_HandleTypeDef *handle) {
-    CHECK(handle == &hUsbDeviceFS && !powered && registered && !irq_enabled);
+    CHECK(handle == &hUsbDeviceFS && (!powered || requested_disconnect) && registered && !irq_enabled);
     deinits++;
     prepared = registered = attached = false;
     return USBD_OK;
@@ -111,6 +111,15 @@ int main(void) {
         CHECK(!attached && !prepared && deinits == i+1);
     }
     puts("VBUS absent at boot, removed during initialization, attached, detached and reattached passed.");
+    powered = true;
+    USB_Device_PollVBUS();
+    requested_disconnect = true;
+    USB_Device_Disconnect();
+    USB_Device_Disconnect();
+    CHECK(!attached && !prepared && deinits == 4);
+    requested_disconnect = false;
+    USB_Device_PollVBUS();
+    CHECK(attached && inits == 5 && starts == 4);
     line_coding();
     puts("CDC line coding defaults, round trip, bad length, and reinitialization passed.");
     return 0;

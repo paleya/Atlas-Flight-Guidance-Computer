@@ -6,7 +6,7 @@ endif()
 get_filename_component(atlas_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
 set(board "${atlas_root}/Core/Board")
 set(units
-    Core/runtime.c Core/record.c Core/fault.c Helpers/spi_registers.c
+    Core/runtime.c Core/record.c Core/fault.c Core/dfu.c Helpers/spi_registers.c
     Sensors/motion.c Sensors/stationary.c Sensors/diagnostics.c Sensors/lsm6dsv16b.c Sensors/adxl375.c Sensors/mmc5983ma.c
     Sensors/environment.c Sensors/ms5611.c Sensors/ms5611_math.c Sensors/bno_reports.c
     Sensors/BNO085/atlas_bno085.c Sensors/BNO085/atlas_time.c Sensors/BNO085/SH2/sh2.c
@@ -23,6 +23,10 @@ set(units
 list(TRANSFORM units PREPEND "${atlas_root}/")
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${units})
 set_property(SOURCE ${units} APPEND PROPERTY COMPILE_OPTIONS -fstack-usage)
+# Reset_Handler calls the DFU check before SystemInit enables the FPU.
+set_property(SOURCE "${atlas_root}/Core/dfu.c" APPEND PROPERTY COMPILE_OPTIONS
+    "$<$<C_COMPILER_ID:GNU>:-mgeneral-regs-only>"
+    "$<$<C_COMPILER_ID:Clang,ARMClang,AppleClang>:-mno-implicit-float>")
 set(dirs Core Helpers Interface Sensors Sensors/BNO085 Sensors/BNO085/SH2 LoRa Logging
     Logging/FatFs "Ground Station" "Flight State Control" "State Estimation" "Control Algorithm")
 list(TRANSFORM dirs PREPEND "${atlas_root}/")

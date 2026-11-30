@@ -50,32 +50,39 @@ USBD_HandleTypeDef hUsbDeviceFS;
  */
 /* USER CODE BEGIN 0 */
 
+static bool usb_initialized;
+
 static bool usb_host_powered(void)
 {
   return HAL_GPIO_ReadPin(USB_BUS_GPIO_Port, USB_BUS_Pin) == GPIO_PIN_SET;
 }
 
-void USB_Device_PollVBUS(void)
+void USB_Device_Disconnect(void)
 {
-  static bool attached;
-  bool powered = usb_host_powered();
-  if (powered == attached) return;
-
-  if (powered) {
-    MX_USB_DEVICE_Init();
-    /* VBUS may disappear while the PHY and descriptors are initialized. */
-    if (usb_host_powered()) {
-      if (USBD_Start(&hUsbDeviceFS) != USBD_OK) Error_Handler();
-      attached = true;
-      return;
-    }
-  }
-
+  if (!usb_initialized) return;
   HAL_NVIC_DisableIRQ(OTG_FS_IRQn);
   if (USBD_DeInit(&hUsbDeviceFS) != USBD_OK) Error_Handler();
   /* The non-composite ST stack leaves class counters and endpoint bookkeeping set. */
   hUsbDeviceFS = (USBD_HandleTypeDef){0};
-  attached = false;
+  usb_initialized = false;
+}
+
+void USB_Device_PollVBUS(void)
+{
+  bool powered = usb_host_powered();
+  if (powered == usb_initialized) return;
+
+  if (powered) {
+    MX_USB_DEVICE_Init();
+    usb_initialized = true;
+    /* VBUS may disappear while the PHY and descriptors are initialized. */
+    if (usb_host_powered()) {
+      if (USBD_Start(&hUsbDeviceFS) != USBD_OK) Error_Handler();
+      return;
+    }
+  }
+
+  USB_Device_Disconnect();
 }
 
 /* USER CODE END 0 */

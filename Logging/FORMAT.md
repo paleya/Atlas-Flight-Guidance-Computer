@@ -152,6 +152,19 @@ still in progress. Wait for fresh pressure/setup completion, then issue a new re
 
 Each frame is printable ASCII. The CRC is CRC-16/CCITT-FALSE over the bytes of the payload. It starts at 0xFFFF with polynomial 0x1021 and has no final XOR. Its four hex digits follow an asterisk. Every frame ends in LF. A new at-sign restarts the receiver after a truncated frame.
 
+### Local USB firmware update
+
+Once this firmware is installed, leave BOOT0 low and keep USB connected. Close the dashboard's serial connection and send the matching line to the board's own CDC port from a serial terminal at 115200 baud. End the line with LF.
+
+| Connected board | Complete request |
+| --- | --- |
+| Ground station | `@U1,DFU,GROUND*9886` |
+| Flight computer | `@U1,DFU,FLIGHT*A4D9` |
+
+The selected COM port disappears and the board reappears as STM32 DFU. Select its DFU serial in CubeProgrammer or `Flash.ps1 -Transport dfu`, write and verify the matching package, and leave automatic run disabled. Power-cycle that board's main supply once, keeping USB connected. Its application starts with CDC available for the next update. A board running earlier firmware needs its first installation through the existing BOOT0 or SWD procedure.
+
+### Command and telemetry frames
+
 ```text
 @D1,<vehicle CSV row>*<CRC><LF>
 @C1,<request id>,<verb>[,<arguments>]*<CRC><LF>

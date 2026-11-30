@@ -3,6 +3,7 @@
 #include "serial.h"
 #include "frame.h"
 #include "commands.h"
+#include "dfu.h"
 #include "radio_status.h"
 #include "bridge.h"
 #include "storage.h"
@@ -299,6 +300,11 @@ static void receive(Port p) {
         lost=serial_drops(p);
         if (lost!=drops[i]) {
             discard_partial(p,i); drops[i]=lost;
+            continue;
+        }
+        /* Maintenance frames terminate on this board's physical USB port. */
+        if (p == PORT_USB && !strcmp(payload, ATLAS_GROUND ? "U1,DFU,GROUND" : "U1,DFU,FLIGHT")) {
+            if ((uint32_t)uptime_ms() - frame_start[i] < 1000U) dfu_request();
             continue;
         }
         Command command;

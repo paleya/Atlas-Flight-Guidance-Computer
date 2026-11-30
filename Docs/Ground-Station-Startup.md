@@ -49,6 +49,10 @@ Target: **STM32H743ZIT6 revision V**, with 8 MHz HSE and 32.768 kHz LSE. The app
 
 ### USB DFU route
 
+On a ground board running this firmware, leave BOOT0 low and send `@U1,DFU,GROUND*9886` followed by LF on its own COM port. After the verified DFU write, cycle main power once with USB connected. [USB request and transfer procedure](../Logging/FORMAT.md#local-usb-firmware-update)
+
+For initial installation or recovery using BOOT0, follow these steps.
+
 1. With all power off, check the Rev. 0.1 USB wiring. The reference schematic and manufacturing attributes disagree: expected J2 A6/B6 (D+) reaches PA12 and A7/B7 (D-) reaches PA11 through protection. Resolve any actual reversal before USB use. Verify J1 pin 2 positive VIN_RAW, pin 1 ground and the regulated rails using the reviewed main supply.
 2. STM32 BOOT0 is **TP8**, normally low; reset is **TP13 / NRST**. TP12 is GNSS SAFEBOOT, not the MCU boot pin. With power off, connect TP8 to board 3.3 V through approximately 1 kohm. Hold NRST low, apply main power, connect USB data and release reset. Never apply 5 V to a 3.3 V logic pin.
 3. Refresh CubeProgrammer's **USB** device list. Select the intended DFU serial, connect and confirm STM32H743, 2 MiB flash and revision V. DFU commonly appears as `0483:DF11`, not a COM port. Under ordinary boot options BOOT0 high selects the ROM loader; changed option bytes need investigation.

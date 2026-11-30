@@ -230,6 +230,13 @@ SECTIONS
   PROVIDE( __bss_start = __tbss_start );
   PROVIDE( __bss_size = __bss_end - __bss_start );
 
+  /* One-shot USB DFU request retained across SYSRESETREQ. */
+  .dfu_request (NOLOAD) : ALIGN(32)
+  {
+    atlas_dfu_marker = .;
+    . += 32;
+  } >RAM
+
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack (NOLOAD) :
   {

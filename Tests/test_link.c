@@ -5,6 +5,9 @@
 #include "recorder.h"
 #include "storage.h"
 #include "hil.h"
+#include "dfu.h"
+#include "stm32h7xx.h"
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +33,38 @@ static bool hil_active;
 static unsigned hil_requests;
 static uint32_t receive_drops[PORT_COUNT];
 static uint32_t transmit_failures[PORT_COUNT];
+
+TestRCC test_rcc;
+TestSCB test_scb;
+volatile uint32_t atlas_dfu_marker[2];
+static jmp_buf dfu_reset;
+static bool reset_expected, usb_disconnected, interrupts_masked, cache_cleaned;
+static uint32_t disconnected_at;
+
+void USB_Device_Disconnect(void) {
+    CHECK(reset_expected && !usb_disconnected);
+    usb_disconnected = true;
+    disconnected_at = tick;
+}
+void osDelay(uint32_t ticks) {
+    CHECK(usb_disconnected && !interrupts_masked);
+    tick += ticks;
+}
+void __disable_irq(void) { interrupts_masked = true; }
+void SCB_CleanDCache_by_Addr(volatile void *address, int32_t size) {
+    CHECK(interrupts_masked && address == atlas_dfu_marker && size == sizeof atlas_dfu_marker);
+    CHECK(atlas_dfu_marker[0] && atlas_dfu_marker[1] == ~atlas_dfu_marker[0]);
+    cache_cleaned = true;
+}
+void NVIC_SystemReset(void) {
+    CHECK(reset_expected && usb_disconnected && interrupts_masked && tick - disconnected_at >= 100);
+    CHECK(cache_cleaned == !!(SCB->CCR & SCB_CCR_DC_Msk));
+    reset_expected = usb_disconnected = interrupts_masked = cache_cleaned = false;
+    SCB->CCR = 0;
+    RCC->RSR = RCC_RSR_SFTRSTF | RCC_RSR_PINRSTF;
+    longjmp(dfu_reset, 1);
+}
+
 bool hil_enabled(void) { return hil_active; }
 const char *hil_request(HilOperation op,uint32_t id,uint32_t value,const int32_t args[6],unsigned source) {
     (void)id; (void)value; (void)args; (void)source; hil_requests++;
@@ -73,6 +108,75 @@ static void poll(uint32_t ms) {
     for (unsigned i = 0; i < PORT_COUNT; i++) cable[i].output[0] = 0;
     link_poll(ms);
 }
+static void normal_usb_command(unsigned id) {
+    char request[48], reply[32];
+    snprintf(request, sizeof request, "C1,%u,BEEP,4800,150", id);
+    snprintf(reply, sizeof reply, "A1,%u,QUEUED", id);
+    feed(PORT_USB, request);
+    poll(tick + 2);
+    if (ATLAS_GROUND) CHECK(!strcmp(cable[PORT_RADIO].output, request));
+    else CHECK(!strcmp(cable[PORT_USB].output, reply) && beeps == id);
+}
+
+static void usb_dfu(void) {
+    const char *local = ATLAS_GROUND ? "U1,DFU,GROUND" : "U1,DFU,FLIGHT";
+    const char *peer = ATLAS_GROUND ? "U1,DFU,FLIGHT" : "U1,DFU,GROUND";
+    Cable *usb = &cable[PORT_USB];
+    RCC->RSR = RCC_RSR_PORRSTF | RCC_RSR_BORRSTF | RCC_RSR_PINRSTF;
+    CHECK(!dfu_take_request());
+    normal_usb_command(1);
+
+    feed(PORT_RADIO, local);
+    poll(tick + 2);
+    CHECK(!cable[PORT_RADIO].output[0] && !usb->output[0]);
+    feed(PORT_USB, peer);
+    poll(tick + 2);
+    CHECK(!cable[PORT_RADIO].output[0] && !usb->output[0]);
+    feed(PORT_USB, local);
+    usb->input[usb->length - 2] = '0'; /* Both published CRCs end in a nonzero digit. */
+    poll(tick + 2);
+    feed(PORT_USB, local);
+    usb->aged = true;
+    usb->received_at = tick;
+    poll(tick + 1000);
+
+    uint32_t magic = 0;
+    for (unsigned update = 0; update < 2; ++update) {
+        feed(PORT_USB, local);
+        CHECK(!strcmp(usb->input, ATLAS_GROUND ? "@U1,DFU,GROUND*9886\n" : "@U1,DFU,FLIGHT*A4D9\n"));
+        usb->length--; /* Split off the LF. Entry requires a complete frame. */
+        poll(tick + 2);
+        usb->length++;
+        SCB->CCR = update ? SCB_CCR_DC_Msk : 0;
+        reset_expected = true;
+        if (setjmp(dfu_reset) == 0) {
+            poll(tick + 2);
+            CHECK(0 && "the local USB update must reset the board");
+        }
+        magic = atlas_dfu_marker[0];
+        CHECK(dfu_take_request());
+        CHECK(!atlas_dfu_marker[0] && !atlas_dfu_marker[1] && !dfu_take_request());
+        RCC->RSR = RCC_RSR_PORRSTF | RCC_RSR_PINRSTF | RCC_RSR_BORRSTF;
+        CHECK(!dfu_take_request());
+        normal_usb_command(update + 2);
+    }
+
+    /* Even a retained valid marker cannot override a power or watchdog reset. */
+    const uint32_t other_resets[] = {RCC_RSR_PORRSTF | RCC_RSR_SFTRSTF, RCC_RSR_BORRSTF,
+                                     RCC_RSR_IWDG1RSTF, RCC_RSR_WWDG1RSTF, RCC_RSR_PINRSTF};
+    for (unsigned i = 0; i < sizeof other_resets / sizeof *other_resets; ++i) {
+        atlas_dfu_marker[0] = magic;
+        atlas_dfu_marker[1] = ~magic;
+        RCC->RSR = other_resets[i];
+        CHECK(!dfu_take_request() && !atlas_dfu_marker[0] && !atlas_dfu_marker[1]);
+        CHECK(RCC->RSR == other_resets[i]);
+    }
+    RCC->RSR = RCC_RSR_SFTRSTF;
+    atlas_dfu_marker[1] = ~magic; /* Reset between writing the guard and committing the request. */
+    CHECK(!dfu_take_request());
+    atlas_dfu_marker[0] = magic; /* A missing guard must also be rejected. */
+    CHECK(!dfu_take_request());
+}
 bool serial_pop(Port port, uint8_t *value) {
     Cable *c = &cable[port];
     if (c->index == c->length) return false;
@@ -103,6 +207,7 @@ bool serial_write(Port port, const uint8_t *bytes, size_t length) {
     const char *payload = NULL;
     for (size_t i = 0; i < length; i++) payload = frame_read(&reader, bytes[i]);
     CHECK(payload && strlen(payload) < sizeof cable[port].output);
+    CHECK(port != PORT_RADIO || strncmp(payload, "U1,", 3));
     strcpy(cable[port].output, payload);
     return true;
 }
@@ -606,6 +711,7 @@ static void outage_telemetry(void) {
     CHECK(!cable[PORT_RADIO].output[0] && !cable[PORT_USB].output[0]);
 }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "usb-dfu")) { usb_dfu(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "outage")) { outage_telemetry(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "receive-boundaries")) { receive_boundaries(); return 0; }
     if (argc == 2 && (!strcmp(argv[1], "direct-tx-timeout") || !strcmp(argv[1], "toggle-tx-timeout"))) {

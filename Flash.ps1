@@ -54,7 +54,7 @@ try {
     if ($PSCmdlet.ShouldProcess("$Transport serial $Serial", "Program and verify $Role firmware")) {
         & $Programmer @arguments
         if ($LASTEXITCODE) { throw 'Programming/verification failed. Preserve the programmer output; do not assume the image is usable.' }
-        Write-Host 'Programmer completed successfully. Disconnect, power off, return BOOT0 LOW, then power on for the startup checks.'
+        Write-Host 'Programming and verification complete. Power-cycle the target with BOOT0 low to start the application.'
     }
 } finally {
     $snapshot.Delete($true)

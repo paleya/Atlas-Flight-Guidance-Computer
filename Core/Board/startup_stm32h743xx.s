@@ -62,6 +62,20 @@ Reset_Handler:
 
 /* Call the ExitRun0Mode function to configure the power supply */
   bl  ExitRun0Mode
+/* On a requested software reset the core is in privileged Thread mode on MSP,
+ * with reset clocks, IRQs and caches. Transfer before starting HAL or IWDG. */
+  bl   dfu_take_request
+  cbz  r0, .Lboot_application
+  ldr  r0, =0x1FF09800   /* STM32H743 system bootloader vectors (AN2606) */
+  ldr  r1, =0xE000ED08   /* SCB->VTOR */
+  str  r0, [r1]
+  dsb
+  isb
+  ldr  r1, [r0]
+  ldr  r2, [r0, #4]
+  msr  msp, r1
+  bx   r2
+.Lboot_application:
 /* Call the clock system initialization function.*/
   bl  SystemInit
 
