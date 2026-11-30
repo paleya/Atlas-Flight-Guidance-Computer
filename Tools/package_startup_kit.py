@@ -1,28 +1,15 @@
 """Bundle validated prebuilt images, uploader, dashboard and startup guides."""
 from pathlib import Path
-from tempfile import TemporaryDirectory
-import zipfile
 
 from firmware import read_verified_package
+from package_files import write_zip as write_kit
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def write_kit(destination, contents):
-    """Publish the archive only after every member has been written and checked."""
-    with TemporaryDirectory(dir=destination.parent) as staging:
-        candidate = Path(staging) / destination.name
-        with zipfile.ZipFile(candidate, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for name, data in contents:
-                archive.writestr(name, data)
-        with zipfile.ZipFile(candidate) as archive:
-            if archive.testzip() is not None:
-                raise ValueError("Startup kit CRC verification failed")
-        candidate.replace(destination)
-
-
 def main():
-    files = [ROOT / "Flash.ps1", ROOT / "Tools/firmware.py", ROOT / "Docs/System-Audit.md",
+    files = [ROOT / "output/Atlas-Package-Manager-Windows-x64.zip", ROOT / "Flash.ps1",
+             ROOT / "Tools/firmware.py", ROOT / "Docs/System-Audit.md",
              ROOT / "Docs/Apogee-Pressure-Review.md", ROOT / "Docs/Resilience-Audit.md"]
     deployment = []
     for role in ("flight", "ground"):
@@ -30,7 +17,7 @@ def main():
         _, verified = read_verified_package(manifest, role)
         deployment.extend(((manifest.parent / name).relative_to(ROOT).as_posix(), data)
                           for name, data in verified.items())
-    for stem in ("Flight-Computer-Startup", "Ground-Station-Startup"):
+    for stem in ("Flight-Computer-Startup", "Ground-Station-Startup", "Firmware-Updates"):
         files.extend((ROOT / "Docs" / f"{stem}.md", ROOT / "output/pdf" / f"{stem}.pdf"))
     for name in ("Start.cmd", "serve.py", "index.html", "station.css", "station.mjs", "protocol.mjs",
                  "plots.mjs", "body-axes.mjs", "ascent-review.mjs", "onboard.mjs"):
@@ -47,10 +34,13 @@ def main():
     destination = ROOT / "output/Atlas-Startup-Kit.zip"
     # Read everything before replacing an existing kit, so a missing guide/asset fails early.
     contents = [(p.relative_to(ROOT).as_posix(), p.read_bytes()) for p in files]
-    readme = """ATLAS STARTUP KIT - 22 November 2026
+    readme = """ATLAS STARTUP KIT
 
 Extract the ZIP before use. Start with output/pdf/Flight-Computer-Startup.pdf
 and output/pdf/Ground-Station-Startup.pdf. Both target STM32H743ZIT6 revision V.
+To review or export a board package, extract output/Atlas-Package-Manager-Windows-x64.zip
+and double-click Atlas-Package-Manager.exe inside it. Choose the kit folder under
+Project folder if needed. The Open manual button opens the firmware update guide.
 
 PREBUILT INSTALLATION
 Use STM32CubeProgrammer with the matching build/deploy/flight or ground HEX.

@@ -22,6 +22,18 @@ set(units
     Logging/storage.c Logging/journal.c Logging/sd_disk.c Logging/FatFs/ff.c)
 list(TRANSFORM units PREPEND "${atlas_root}/")
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE ${units})
+# This passive identifier travels in the image, even when the package is copied elsewhere.
+find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  set(atlas_stamp "${CMAKE_CURRENT_BINARY_DIR}/atlas_source_stamp.c")
+  add_custom_target(atlas_source_stamp
+      COMMAND "${Python3_EXECUTABLE}" -B "${atlas_root}/Tools/firmware.py" source-id
+              --root "${atlas_root}" --write-c "${atlas_stamp}"
+      BYPRODUCTS "${atlas_stamp}" VERBATIM)
+  add_dependencies(${CMAKE_PROJECT_NAME} atlas_source_stamp)
+  target_sources(${CMAKE_PROJECT_NAME} PRIVATE "${atlas_stamp}")
+  target_link_options(${CMAKE_PROJECT_NAME} PRIVATE "LINKER:--undefined=atlas_build_source")
+endif()
 set_property(SOURCE ${units} APPEND PROPERTY COMPILE_OPTIONS -fstack-usage)
 # Reset_Handler calls the DFU check before SystemInit enables the FPU.
 set_property(SOURCE "${atlas_root}/Core/dfu.c" APPEND PROPERTY COMPILE_OPTIONS

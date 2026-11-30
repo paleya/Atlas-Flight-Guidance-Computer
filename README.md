@@ -12,11 +12,17 @@ On Windows, double-click `Ground Station/Start.cmd`, select **Open CSV**, and ch
 
 ## Build
 
+Open **Atlas-Package-Manager.exe** in `output/Atlas-Package-Manager/` to review, save or upload firmware for either board. On a fresh checkout or another PC, extract the portable ZIP first. For a USB update, connect a powered Atlas with a USB-C data cable, review its package and choose **Upload over USB-C…**. Select the board and click **Upload and verify**. USB uploads use STM32CubeProgrammer and its DFU driver. [Windows app ZIP](output/Atlas-Package-Manager-Windows-x64.zip) · [Firmware update manual](Docs/Firmware-Updates.md#upload-over-usb-c) · [Printable PDF](output/pdf/Firmware-Updates.pdf)
+
+For changes to the desktop app itself, the entry point is `Tools/package_manager.py`. Rebuild the app folder and portable ZIP on Windows x64 with Python, Tk and PyInstaller 6 using `python -m PyInstaller --workpath build/desktop --distpath output Tools/Atlas-Package-Manager.spec`. The specification bundles the PDF from `output/pdf`.
+
 The **Hardware-in-the-loop roll test** panel runs a Calibration-only bench session through the paired ground station. Enter simulated airspeed/altitude MSL and measured PWM3–6 directions, then hold still for alignment before rolling the airframe. The real IMU feeds the existing roll controller; a separate control-state copy supplies simulated ascending-coast velocity and height. Flight and HIL share the approved mirrored CFD model: equal/opposite moment requests produce equal/opposite fin angles. HIL blocks deployment and returns neutral on Stop, a two-second keepalive timeout or sensor failure. Normal flight still requires measured servo directions and eligible state/model inputs. See the final HIL section in each startup guide.
 
 For physical installation and operation, use the [flight startup guide](Docs/Flight-Computer-Startup.md) and [ground station startup guide](Docs/Ground-Station-Startup.md). Printable copies are in `output/pdf/`. They cover USB DFU and custom-header SWD programming, radio pairing, calibration, controls and first-boot checks.
 
-`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, current dashboard, startup guides and the apogee/pressure and resilience reviews for a laptop without compilers. It has been refreshed after the November 22 resilience changes. The postflight exporter is available in this checkout. [Audit and verification](Docs/Resilience-Audit.md)
+`output/Atlas-Startup-Kit.zip` contains both checked firmware packages, the upload helper, dashboard, startup guides and the apogee/pressure and resilience reviews for a laptop without compilers. This November 22 release predates the servo mounting update. The current recorder source publishes the fin positions at boot, and the current dashboard reads them for live telemetry and CSV replay. [Fin and servo orientation](Core/BOARD.md#fin-and-servo-orientation)
+
+The postflight exporter is available in this checkout. [Audit and verification](Docs/Resilience-Audit.md)
 
 Extract the kit and read `START-HERE.txt`. To refresh it after a build, render the guides with `Tools/render_startup_guides.py` (ReportLab required), then run `python Tools/package_startup_kit.py`.
 

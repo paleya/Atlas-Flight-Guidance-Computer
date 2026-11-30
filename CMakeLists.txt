@@ -194,6 +194,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME firmware_package COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/Tests/test_firmware.py")
+        add_test(NAME desktop_package_manager COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/Tests/test_package_manager.py")
         add_test(NAME cfd_source_equivalence COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_cfd_source.py" "$<TARGET_FILE:cfd_probe>")
         add_test(NAME postflight_replay COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_replay.py")
         add_test(NAME ground_dashboard_launcher COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_ground_launcher.py")
@@ -203,6 +205,9 @@ if(NOT CMAKE_CROSSCOMPILING)
             if(ATLAS_POWERSHELL)
                 add_test(NAME flash_offline_contract COMMAND "${ATLAS_POWERSHELL}" -NoProfile -NonInteractive -File
                     "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_flash.ps1" -Python "${Python3_EXECUTABLE}")
+                add_test(NAME firmware_update_cross_build COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Tests/test_update_build.py" "${ATLAS_POWERSHELL}")
+                set_tests_properties(firmware_update_cross_build PROPERTIES SKIP_RETURN_CODE 77)
             endif()
         endif()
     endif()

@@ -1,9 +1,10 @@
-"""Render the two repository Markdown startup guides to printable PDFs.
+"""Render the repository's Markdown startup and update guides to printable PDFs.
 
 Run with a Python environment containing reportlab. Firmware tools need no PDF libraries.
 """
 from html import escape
 from pathlib import Path
+import argparse
 import re
 import textwrap
 
@@ -42,12 +43,12 @@ styles = {
 }
 
 
-def inline(s):
+def inline(s, code_size):
     chunks = []
     def save(markup):
         chunks.append(markup)
         return f"ZZTOKEN{len(chunks)-1}ZZ"
-    s = re.sub(r"`([^`]+)`", lambda m: save(f'<font name="{MONO}" size="8">{escape(m[1])}</font>'), s)
+    s = re.sub(r"`([^`]+)`", lambda m: save(f'<font name="{MONO}" size="{code_size}">{escape(m[1])}</font>'), s)
     s = re.sub(r"\[([^\]]+)\]\(([^)]+)\)",
                lambda m: save(f'<link href="{escape(m[2], quote=True)}" color="#007B83">{escape(m[1])}</link>'), s)
     s = escape(s)
@@ -57,7 +58,7 @@ def inline(s):
     return s
 
 
-def parse(markdown):
+def parse(markdown, sheet, code_size):
     lines, result, i = markdown.splitlines(), [], 0
     while i < len(lines):
         line = lines[i].strip()
@@ -73,7 +74,7 @@ def parse(markdown):
                                           drop_whitespace=False, break_long_words=False, break_on_hyphens=False) or [""])
                 i += 1
             i += 1
-            result.append(Preformatted("\n".join(code), styles["code"]))
+            result.append(Preformatted("\n".join(code), sheet["code"]))
         elif line.startswith("|"):
             rows = [line]
             while i < len(lines) and lines[i].lstrip().startswith("|"):
@@ -84,7 +85,7 @@ def parse(markdown):
             widths = [158, 358] if n == 2 else [118, 240, 158]
             if n != len(widths):
                 widths = [516/n]*n
-            table = LongTable([[Paragraph(inline(c), styles["th" if r == 0 else "cell"]) for c in row]
+            table = LongTable([[Paragraph(inline(c, code_size), sheet["th" if r == 0 else "cell"]) for c in row]
                                for r, row in enumerate(cells)], colWidths=widths, repeatRows=1, hAlign="LEFT")
             table.setStyle(TableStyle([
                 ("BACKGROUND", (0,0), (-1,0), INK),
@@ -96,14 +97,15 @@ def parse(markdown):
             result.extend([table, Spacer(1,9)])
         elif line.startswith("#"):
             m = re.match(r"(#{1,3}) (.*)", line)
-            result.append(Paragraph(inline(m[2]), styles[f"h{len(m[1])}"]))
+            result.append(Paragraph(inline(m[2], code_size), sheet[f"h{len(m[1])}"]))
         else:
             # Repository guide paragraphs are unwrapped; preserve explicit ordered steps.
-            result.append(Paragraph(inline(line), styles["body"]))
+            result.append(Paragraph(inline(line, code_size), sheet["body"]))
     return result
 
 
-def render(stem, label):
+def render(stem, label, *, title=None, subject="Installation, calibration and operation",
+           footer="22 NOV 2026  |  REV 0.1 HARDWARE  |  COMMISSIONING GUIDE"):
     source = ROOT / "Docs" / f"{stem}.md"
     dest = OUT / f"{stem}.pdf"
     def chrome(canvas, doc):
@@ -115,16 +117,34 @@ def render(stem, label):
         canvas.drawRightString(564, 750, label.upper())
         canvas.setStrokeColor(colors.HexColor("#CBDADD")); canvas.line(48, 42, 564, 42)
         canvas.setFont(SANS, 7.5)
-        canvas.drawString(48, 29, "22 NOV 2026  |  REV 0.1 HARDWARE  |  COMMISSIONING GUIDE")
+        canvas.drawString(48, 29, footer)
         canvas.drawRightString(564, 29, str(doc.page))
         canvas.restoreState()
     doc = SimpleDocTemplate(str(dest), pagesize=letter, leftMargin=48, rightMargin=48,
-                           topMargin=61, bottomMargin=54, title=f"Atlas {label} Startup",
-                           author="MARC / Atlas", subject="Installation, calibration and operation")
-    doc.build(parse(source.read_text(encoding="utf-8")), onFirstPage=chrome, onLaterPages=chrome)
+                           topMargin=61, bottomMargin=54, title=title or f"Atlas {label} Startup",
+                           author="MARC / Atlas", subject=subject)
+    sheet = styles.copy()
+    inline_size = 8
+    if stem == "Firmware-Updates":
+        inline_size = 9.2
+        for key, size, leading in (("body", 10.5, 14.4), ("cell", 9.4, 12.7),
+                                   ("th", 9.4, 12.7), ("code", 9, 12.5)):
+            sheet[key] = styles[key].clone(key, fontSize=size, leading=leading)
+    doc.build(parse(source.read_text(encoding="utf-8"), sheet, inline_size), onFirstPage=chrome, onLaterPages=chrome)
     print(dest)
 
 
 if __name__ == "__main__":
-    render("Flight-Computer-Startup", "flight computer")
-    render("Ground-Station-Startup", "ground station")
+    guides = {
+        "Flight-Computer-Startup": {"label": "flight computer"},
+        "Ground-Station-Startup": {"label": "ground station"},
+        "Firmware-Updates": {"label": "firmware maintenance", "title": "Atlas firmware updates",
+                             "subject": "Board updates, package identity and verification",
+                             "footer": "ATLAS   /   FIRMWARE MAINTENANCE"},
+    }
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("guide", choices=guides, nargs="?", help="Render one guide (default: all)")
+    selection = parser.parse_args().guide
+    for stem, options in guides.items():
+        if selection is None or selection == stem:
+            render(stem, **options)

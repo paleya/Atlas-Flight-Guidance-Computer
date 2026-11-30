@@ -1,4 +1,5 @@
 import sys
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Tools"))
 import package_startup_kit as kit
-from firmware import verify
+from firmware import package, verify
+from test_firmware import fixture
 
 
 class KitTest(unittest.TestCase):
@@ -42,14 +44,22 @@ class KitTest(unittest.TestCase):
             extracted = Path(directory) / "extracted"
             destination = root / "output/Atlas-Startup-Kit.zip"
             with zipfile.ZipFile(ROOT / "output/Atlas-Startup-Kit.zip") as archive:
-                archive.extractall(root)
+                for member in archive.namelist():
+                    if not member.startswith("build/deploy/"):
+                        archive.extract(member, root)
+            for relative in ("output/Atlas-Package-Manager-Windows-x64.zip", "Tools/firmware.py", "Flash.ps1",
+                             "Docs/Firmware-Updates.md", "output/pdf/Firmware-Updates.pdf"):
+                shutil.copyfile(ROOT / relative, root / relative)
+            for role in ("flight", "ground"):
+                fixture(root, role)
+                package(role, root, root / "build/deploy" / role)
             snapshot = kit.read_verified_package
 
             def change_source_after_read(manifest, role):
                 info, files = snapshot(manifest, role)
                 if role == "flight":
                     name = info["files"]["hex"]["name"]
-                    (manifest.parent / name).write_bytes(files[name][:256])
+                    (manifest.parent / name).write_bytes(files[name][:len(files[name]) // 2])
                 return info, files
 
             with patch.object(kit, "ROOT", root), patch.object(kit, "read_verified_package", change_source_after_read):
@@ -59,6 +69,8 @@ class KitTest(unittest.TestCase):
                 verify(root / "build/deploy/flight/manifest.json", "flight")
             with zipfile.ZipFile(destination) as archive:
                 self.assertIsNone(archive.testzip())
+                for relative in ("output/Atlas-Package-Manager-Windows-x64.zip", "Docs/Firmware-Updates.md", "output/pdf/Firmware-Updates.pdf"):
+                    self.assertEqual(archive.read(relative), (ROOT / relative).read_bytes())
                 archive.extractall(extracted)
             for role in ("flight", "ground"):
                 verify(extracted / "build/deploy" / role / "manifest.json", role)

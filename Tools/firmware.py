@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 
 FLASH = 0x08000000
 FLASH_END = FLASH + 1024 * 1024  # Current application must fit bank 1.
@@ -16,11 +17,81 @@ RAM = 0x24000000
 RAM_END = RAM + 512 * 1024
 PRODUCTS = {"flight": b"Atlas Flight Computer\0", "ground": b"Atlas Ground Station\0"}
 STEMS = {"flight": "atlas-recorder", "ground": "atlas-ground"}
+SOURCE_MARK = b"ATLAS_FW_SOURCE_V1="
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".s", ".asm",
+                   ".inc", ".ld", ".cmake", ".in", ".ioc"}
+SOURCE_NAMES = {"CMakeLists.txt", "CMakePresets.json"}
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class SourceMismatch(ValueError):
+    def __init__(self, report):
+        self.report = report
+        super().__init__(f"Current source required. Source status is {report['SourceStatus']}")
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def source_fingerprint(root):
+    """Hash source paths and contents, including local edits, independently of Git."""
+    root = Path(root).resolve()
+    require((root / "CMakeLists.txt").is_file() and (root / "Core/application.cmake").is_file(),
+            "Firmware source checkout unavailable")
+
+    def walk_error(error):
+        raise error
+
+    inputs = ["Tools/firmware.py"] if (root / "Tools/firmware.py").is_file() else []
+    for directory, children, names in os.walk(root, onerror=walk_error):
+        directory = Path(directory)
+        if directory != root and "CMakeCache.txt" in names and "CMakeLists.txt" not in names:
+            children.clear()
+            continue
+        children[:] = [name for name in children if not name.startswith(".") and
+                       name not in {"build", "CMakeFiles", "__pycache__", "node_modules"}]
+        if directory == root:
+            children[:] = [name for name in children if name not in {"Docs", "Tests", "Tools", "output"}]
+        for name in names:
+            path = directory / name
+            if name.startswith(".") or name in {"atlas_source_stamp.c", "atlas-memory.ld"}:
+                continue
+            if name in SOURCE_NAMES or path.suffix.lower() in SOURCE_SUFFIXES or path == root / "Build.ps1":
+                inputs.append(path.relative_to(root).as_posix())
+    tree = hashlib.sha256(SOURCE_MARK)
+    for relative in sorted(inputs):
+        data = (root / relative).read_bytes().replace(b"\r\n", b"\n")
+        tree.update(relative.encode("utf-8") + b"\0")
+        tree.update(hashlib.sha256(data).digest())
+    return tree.hexdigest()
+
+
+def write_source_stamp(path, fingerprint):
+    """An unchanged stamp must not cause an incremental build to relink."""
+    data = b'const char atlas_build_source[] = "' + SOURCE_MARK + fingerprint.encode("ascii") + b'";\n'
+    if path.is_file() and path.read_bytes() == data:
+        return
+    temp = NamedTemporaryFile(dir=path.parent, delete=False)
+    temporary = Path(temp.name)
+    try:
+        with temp:
+            temp.write(data)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def image_source(blob):
+    start = blob.find(SOURCE_MARK)
+    if start == -1:
+        return None
+    start += len(SOURCE_MARK)
+    value = blob[start:start + 64]
+    require(re.fullmatch(b"[0-9a-f]{64}", value) and blob[start + 64:start + 65] == b"\0"
+            and SOURCE_MARK not in blob[start:], "Invalid or ambiguous embedded source fingerprint")
+    return value.decode("ascii")
 
 
 def read_hex(contents):
@@ -127,9 +198,13 @@ def inspect_images(raw, blob, hex_data, role):
     required.append((FLASH, FLASH + 8))
     require(all(address in hex_addresses for start, end in required for address in range(start, end)),
             "HEX omits bytes required by the ELF load image")
-    return {"flash_base": f"0x{FLASH:08X}", "flash_bytes": len(blob),
+    info = {"flash_base": f"0x{FLASH:08X}", "flash_bytes": len(blob),
             "initial_stack": f"0x{sp:08X}", "reset_vector": f"0x{reset:08X}",
             "axi_ram_reserved_bytes": ram_end - RAM}
+    source = image_source(blob)
+    if source is not None:
+        info["source_sha256"] = source
+    return info
 
 
 def digest(contents):
@@ -187,7 +262,7 @@ def publish_package(staged, destination, names):
             shutil.rmtree(backup)
 
 
-def package(role, build_dir, output_dir):
+def package(role, build_dir, output_dir, *, expected_source=None, source_root=PROJECT_ROOT):
     stem = STEMS[role]
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as staging:
@@ -196,6 +271,9 @@ def package(role, build_dir, output_dir):
         for path in inputs:
             shutil.copyfile(build_dir / path.name, path)
         info = inspect(*inputs, role)
+        if expected_source is not None:
+            require(info.get("source_sha256") == expected_source,
+                    "Build output lacks the expected source fingerprint")
         manifest = {"schema": 1, "role": role, "target": "STM32H743ZIT6", "silicon": "revision V (480 MHz)",
                     "created_utc": datetime.now(timezone.utc).isoformat(), "verified_offline": True,
                     "hardware_verified": False, **info,
@@ -204,6 +282,9 @@ def package(role, build_dir, output_dir):
         dest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         verify(dest, role)
         with package_writer(output_dir):
+            if expected_source is not None:
+                require(source_fingerprint(source_root) == expected_source,
+                        "Firmware sources changed during the build. The previous package was preserved")
             publish_package(staged, output_dir, [p.name for p in inputs] + [dest.name])
         return output_dir / dest.name
 
@@ -218,7 +299,8 @@ def read_verified_package(path, role):
     manifest_bytes = path.read_bytes()
     m = json.loads(manifest_bytes.decode("utf-8"))
     require(isinstance(m, dict), "Manifest must be a JSON object")
-    require(m.get("schema") == 1 and m.get("role") == role and m.get("target") == "STM32H743ZIT6",
+    require(type(m.get("schema")) is int and m["schema"] == 1 and
+            m.get("role") == role and m.get("target") == "STM32H743ZIT6",
             "Manifest schema, target or role mismatch")
     contents = {path.name: manifest_bytes}
     inputs = []
@@ -233,9 +315,37 @@ def read_verified_package(path, role):
         contents[p.name] = data
         inputs.append(data)
     info = inspect_images(*inputs, role)
+    require(m.get("source_sha256") == info.get("source_sha256"),
+            "Manifest source fingerprint differs from the image")
     require(all(m.get(k) == v for k, v in info.items()), "Manifest memory layout differs from image")
     require(m.get("verified_offline") is True, "Manifest lacks completed offline validation")
     return m, contents
+
+
+def review(path, role, source_root, expected_hex=None, require_current=False):
+    return describe_verified(verify(path, role), source_root, expected_hex, require_current)
+
+
+def describe_verified(manifest, source_root, expected_hex=None, require_current=False):
+    """Describe a manifest returned by verify or read_verified_package."""
+    hex_sha = manifest["files"]["hex"]["sha256"]
+    if expected_hex is not None:
+        require(expected_hex.lower() == hex_sha, "HEX SHA-256 differs from the reviewed image")
+    source = manifest.get("source_sha256")
+    current = None
+    if source is None:
+        state = "Unrecorded"
+    elif not (source_root / "CMakeLists.txt").is_file() or not (source_root / "Core/application.cmake").is_file():
+        state = "NoCheckout"
+    else:
+        current = source_fingerprint(source_root)
+        state = "Match" if current == source else "Changed"
+    report = {"Role": manifest["role"], "Target": manifest["target"], "Image": manifest["files"]["hex"]["name"],
+              "HexSha256": hex_sha, "SourceStatus": state, "ImageSourceSha256": source,
+              "CheckoutSourceSha256": current}
+    if require_current and state != "Match":
+        raise SourceMismatch(report)
+    return report
 
 
 def main():
@@ -245,13 +355,34 @@ def main():
     build.add_argument("--role", choices=PRODUCTS, required=True)
     build.add_argument("--build-dir", type=Path, required=True)
     build.add_argument("--output-dir", type=Path, required=True)
+    build.add_argument("--expected-source")
+    stamp = commands.add_parser("source-id", help="Fingerprint the current firmware sources")
+    stamp.add_argument("--root", type=Path, default=PROJECT_ROOT)
+    stamp.add_argument("--write-c", type=Path)
     check = commands.add_parser("verify")
     check.add_argument("manifest", type=Path)
     check.add_argument("--role", choices=PRODUCTS, required=True)
+    report = commands.add_parser("review", help="Review an image without contacting hardware")
+    report.add_argument("manifest", type=Path)
+    report.add_argument("--role", choices=PRODUCTS, required=True)
+    report.add_argument("--source-root", type=Path, default=PROJECT_ROOT)
+    report.add_argument("--expected-hex-sha256")
+    report.add_argument("--require-current", action="store_true")
     args = parser.parse_args()
     try:
+        if args.command == "source-id":
+            fingerprint = source_fingerprint(args.root)
+            if args.write_c:
+                write_source_stamp(args.write_c, fingerprint)
+            else:
+                print(fingerprint)
+            return
+        if args.command == "review":
+            print(json.dumps(review(args.manifest, args.role, args.source_root,
+                                    args.expected_hex_sha256, args.require_current)))
+            return
         if args.command == "package":
-            path = package(args.role, args.build_dir, args.output_dir)
+            path = package(args.role, args.build_dir, args.output_dir, expected_source=args.expected_source)
         else:
             path = args.manifest
             verify(path, args.role)

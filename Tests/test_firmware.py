@@ -18,8 +18,8 @@ def record(address, kind, data):
     return ":" + (b + bytes([-sum(b) & 255])).hex().upper() + "\n"
 
 
-def fixture(directory, role="flight", sp=0x24080000, reset=0x08000009, ram_size=0x1000):
-    blob = struct.pack("<II", sp, reset) + b"\0\xbf" * 4 + fw.PRODUCTS[role]
+def fixture(directory, role="flight", sp=0x24080000, reset=0x08000009, ram_size=0x1000, extra=b""):
+    blob = struct.pack("<II", sp, reset) + b"\0\xbf" * 4 + fw.PRODUCTS[role] + extra
     ident = b"\x7fELF\x01\x01\x01" + bytes(9)
     header = struct.pack("<HHIIIIIHHHHHH", 2, 40, 1, reset, 52, 0, 0x5000400, 52, 32, 2, 0, 0, 0)
     program = struct.pack("<IIIIIIII", 1, 128, fw.FLASH, fw.FLASH, len(blob), len(blob), 5, 4)
@@ -36,6 +36,95 @@ class PackageTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+
+    def checkout(self):
+        root = self.root / "source tree"
+        (root / "Core").mkdir(parents=True)
+        (root / "CMakeLists.txt").write_text("project(example)\n")
+        (root / "Core/application.cmake").write_text("# test inputs\n")
+        return root
+
+    def test_source_fingerprint_tracks_dirty_code_and_normalizes_line_endings(self):
+        root = self.checkout()
+        source = root / "Core/device.c"
+        source.write_bytes(b"int a;\n")
+        original = fw.source_fingerprint(root)
+        source.write_bytes(b"int a;\r\n")
+        for folder, name in (("build", "temporary.c"), ("output", "old.c"),
+                             ("Tests", "mock.c"), ("Ground Station", "station.mjs")):
+            (root / folder).mkdir()
+            (root / folder / name).write_text("unrelated change\n")
+        self.assertEqual(fw.source_fingerprint(root), original)
+        for name in ("Core/device.h", "Core/startup.s", "Core/map.ld", "Core/constants.inc",
+                     "Core/options.cmake", "Ground Station/bridge.c", "Build.ps1"):
+            path = root / name
+            path.write_text("changed\n")
+            self.assertNotEqual(fw.source_fingerprint(root), original, name)
+            path.unlink()
+        source.write_bytes(b"int b;\n")
+        self.assertNotEqual(fw.source_fingerprint(root), original)
+        source.write_bytes(b"int a;\n")
+        source.rename(root / "Core/renamed.c")
+        self.assertNotEqual(fw.source_fingerprint(root), original)
+
+    def test_review_binds_current_sources_and_exact_hex_for_both_roles(self):
+        root = self.checkout()
+        fingerprint = fw.source_fingerprint(root)
+        for role in fw.PRODUCTS:
+            fixture(self.root, role, extra=fw.SOURCE_MARK + fingerprint.encode() + b"\0")
+            dest = fw.package(role, self.root, self.root / role, expected_source=fingerprint, source_root=root)
+            image_hash = fw.digest((dest.parent / (fw.STEMS[role] + ".hex")).read_bytes())
+            report = fw.review(dest, role, root, image_hash.upper(), require_current=True)
+            self.assertEqual((report["SourceStatus"], report["HexSha256"]), ("Match", image_hash))
+            self.assertEqual(report["ImageSourceSha256"], report["CheckoutSourceSha256"])
+            with self.assertRaisesRegex(ValueError, "reviewed image"):
+                fw.review(dest, role, root, "0" * 64)
+            self.assertEqual(fw.review(dest, role, self.root)["SourceStatus"], "NoCheckout")
+            with self.assertRaisesRegex(ValueError, "NoCheckout"):
+                fw.review(dest, role, self.root, require_current=True)
+            new_source = root / "Core/added.h"
+            new_source.write_text("/* new revision */")
+            self.assertEqual(fw.review(dest, role, root)["SourceStatus"], "Changed")
+            with self.assertRaisesRegex(ValueError, "Changed"):
+                fw.review(dest, role, root, require_current=True)
+            new_source.unlink()
+            forged = json.loads(dest.read_bytes())
+            forged["source_sha256"] = "0" * 64
+            dest.write_text(json.dumps(forged))
+            with self.assertRaisesRegex(ValueError, "differs from the image"):
+                fw.review(dest, role, root)
+
+    def test_legacy_and_changed_builds_cannot_acquire_a_current_source_label(self):
+        root = self.checkout()
+        fingerprint = fw.source_fingerprint(root)
+        fixture(self.root)
+        dest = fw.package("flight", self.root, self.root / "deploy")
+        previous = {f.name: f.read_bytes() for f in dest.parent.iterdir()}
+        self.assertEqual(fw.review(dest, "flight", root)["SourceStatus"], "Unrecorded")
+        with self.assertRaisesRegex(ValueError, "Unrecorded"):
+            fw.review(dest, "flight", root, require_current=True)
+        with self.assertRaisesRegex(ValueError, "expected source fingerprint"):
+            fw.package("flight", self.root, dest.parent, expected_source=fingerprint, source_root=root)
+        fixture(self.root, extra=fw.SOURCE_MARK + fingerprint.encode() + b"\0")
+        (root / "Core/device.c").write_text("int changed;\n")
+        with self.assertRaisesRegex(ValueError, "changed during the build"):
+            fw.package("flight", self.root, dest.parent, expected_source=fingerprint, source_root=root)
+        self.assertEqual(previous, {f.name: f.read_bytes() for f in dest.parent.iterdir()})
+
+    def test_stamp_is_unambiguous_and_an_unchanged_stamp_keeps_its_timestamp(self):
+        fingerprint = "a" * 64
+        valid = fw.SOURCE_MARK + fingerprint.encode() + b"\0"
+        self.assertEqual(fw.image_source(b"other data" + valid), fingerprint)
+        for invalid in (valid[:-1], valid + valid, fw.SOURCE_MARK + b"wrong\0"):
+            with self.assertRaisesRegex(ValueError, "embedded source fingerprint"):
+                fw.image_source(invalid)
+        source = self.root / "stamp.c"
+        fw.write_source_stamp(source, fingerprint)
+        original = source.stat().st_mtime_ns
+        fw.write_source_stamp(source, fingerprint)
+        self.assertEqual(source.stat().st_mtime_ns, original)
+        fw.write_source_stamp(source, "b" * 64)
+        self.assertIn(fw.SOURCE_MARK + b"b" * 64, source.read_bytes())
 
     def test_roles_round_trip_and_hash_corruption(self):
         for role in ("flight", "ground"):
@@ -136,7 +225,7 @@ class PackageTests(unittest.TestCase):
         fixture(self.root)
         dest = fw.package("flight", self.root, self.root / "flight")
         good = json.loads(dest.read_text())
-        malformed = [None, [], 7, {**good, "files": None}, {**good, "files": []},
+        malformed = [None, [], 7, {**good, "schema": True}, {**good, "files": None}, {**good, "files": []},
                      {**good, "files": {"elf": None}}, {**good, "files": {"elf": []}}]
         for value in malformed:
             with self.subTest(value=value):

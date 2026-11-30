@@ -486,7 +486,12 @@ static void camera_tx_timeout(bool toggle) {
     }
 }
 static void ground_link(void) {
-    const char *data = "D1,17,500,1795200000500,calibration,devices,lsm6=0";
+    /* Relay the recorder's mounting record to both USB and the ground SD mirror. */
+    const Record boot = {.kind = BOOT, .phase = CALIBRATION, .sequence = 1, .uptime_ms = 5,
+                         .value = {1, 0, 0, 3, 4, 5, 6, 1}};
+    char data[LINE_CAPACITY] = "D1,";
+    CHECK(record_csv(&boot, data + 3, sizeof data - 3));
+    CHECK(strstr(data, "fin0_pwm=3 fin90_pwm=4 fin180_pwm=5 fin270_pwm=6 crown_cw_horn_dir=1"));
     feed(PORT_RADIO, data);
     poll(100);
     CHECK(!strcmp(cable[PORT_USB].output, data) && !strcmp(mirror_row, data + 3));

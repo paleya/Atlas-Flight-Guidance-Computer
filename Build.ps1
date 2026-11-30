@@ -22,18 +22,27 @@ try {
     }
     $roles = if ($Role -eq 'all') { @('host','recorder','ground') } else { @($Role) }
     foreach ($target in $roles) {
-        $configuration=@('--preset',$target)
-        if ($target -eq 'host') { $configuration+="-DPython3_EXECUTABLE=$pythonExe" }
+        $configuration=@('--preset',$target,"-DPython3_EXECUTABLE=$pythonExe")
+        $buildArguments=@('--build','--preset',$target,'--parallel','6')
+        if ($target -ne 'host') {
+            $sourceId = & $Python -B Tools/firmware.py source-id
+            if ($LASTEXITCODE -ne 0 -or $sourceId -isnot [string] -or $sourceId -cnotmatch '^[0-9a-f]{64}$') {
+                throw "Could not fingerprint the firmware sources for $target."
+            }
+            # Restoring a source file can leave it older than its previous object.
+            # Recompile the role before recording its source identity in a release.
+            $buildArguments += '--clean-first'
+        }
         & cmake @configuration
         if ($LASTEXITCODE) { throw "Configuration failed for $target" }
-        & cmake --build --preset $target --parallel 6
+        & cmake @buildArguments
         if ($LASTEXITCODE) { throw "Build failed for $target" }
         if ($target -eq 'host') {
             & ctest --preset host
             if ($LASTEXITCODE) { throw 'Recorder host tests failed' }
         } else {
             $deploymentRole = if ($target -eq 'recorder') { 'flight' } else { 'ground' }
-            & $Python Tools/firmware.py package --role $deploymentRole --build-dir "build/windows/$target" --output-dir "build/deploy/$deploymentRole"
+            & $Python Tools/firmware.py package --role $deploymentRole --build-dir "build/windows/$target" --output-dir "build/deploy/$deploymentRole" --expected-source $sourceId
             if ($LASTEXITCODE) { throw "Firmware validation/packaging failed for $target" }
         }
     }
