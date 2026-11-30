@@ -5,6 +5,8 @@ import {AscentReview, reviewedPhase} from './ascent-review.mjs';
 import {atOrAfter, chartValue, estimateHeader, frame, header, parseEstimate, parseRow, position, recorderFixIssue, scaledScalar, Session, unframe} from './protocol.mjs';
 
 const $ = id => document.getElementById(id);
+const pwmChannels = [3, 4, 5, 6];
+const finAngles = [0, 90, 180, 270];
 let session = new Session(), mode = 'idle', port = null, reader = null, writer = null;
 let replayBoots = [];
 let lastRx = null, lastAdvance = null, ack = null, disconnecting = false, loadToken = 0;
@@ -126,7 +128,10 @@ function view() {
     return session.samples[Number($('scrub').value)] || null;
   return session.last ? session.snapshot() : null;
 }
-function reading(row, time) {
+function pulseReading(label, microseconds) {
+  return label + ' ' + (microseconds === undefined ? '—' : microseconds + ' µs');
+}
+function reading(row, time, pwmLabels) {
   if (row.kind === 'sensor_check') {
     if (time - row.ms > 3000) return 'Stale sensor checks';
     return Object.entries(row.v).map(([key, value]) => key + ' ' +
@@ -200,6 +205,8 @@ function reading(row, time) {
   return Object.entries(row.v)
       .filter(([k]) => k !== 'pvt_hex')
       .map(([k, v]) => {
+        if (row.kind === 'servo_output' && pwmLabels.has(k))
+          return pulseReading(pwmLabels.get(k), v);
         if (k.endsWith('_mv'))
           return k.slice(0, -3) + ' ' + (v < 0 ? 'unavailable' : (v / 1000).toFixed(2) + ' V');
         return k + '=' + v;
@@ -320,7 +327,35 @@ function renderPyro(latest, now) {
       ' · ' + r.v.attempts + '/3 pulses' : 'Waiting for channel status';
   }
 }
-function renderHil(latest, time, now, live, phase) {
+function renderServoMount(boot, allowReference) {
+  const fields = boot?.v;
+  const reported = finAngles.map(angle => fields?.['fin' + angle + '_pwm']);
+  const reference = allowReference && fields?.role !== 1 && reported.every(channel => channel === undefined);
+  const channels = reference ? pwmChannels : reported;
+  const known = (reference || fields?.role === 0) && pwmChannels.every(channel => channels.includes(channel));
+  const direction = reference ? 1 : fields?.crown_cw_horn_dir;
+  const turn = direction === 1 ? 'clockwise' : direction === -1 ? 'counterclockwise' : null;
+  $('servo-mount').textContent = known ?
+      (reference ? 'Reference mounting angles' : 'Recorded mounting angles') +
+      ' increase clockwise from the Atlas board normal, looking from nose to tail. ' +
+      (turn ? 'A clockwise crown turn moves each horn ' + turn + ' in this view.' :
+          'The crown-to-horn direction is unreported.') :
+      'Fin mounting positions are unavailable for this session.';
+  const pulseLabels = new Map();
+  for (const channel of pwmChannels) {
+    const output = 'PWM ' + channel;
+    const label = known ? output + ' (' + finAngles[channels.indexOf(channel)] + '°)' : output;
+    const option = $('servo-option-' + channel);
+    if (option.textContent !== label) {
+      option.textContent = label;
+      $('hil-mount-' + channel).textContent = label;
+    }
+    // Only a recorded assignment can identify the position of a recorded pulse.
+    pulseLabels.set('pwm' + channel + '_us', reference ? output : label);
+  }
+  return pulseLabels;
+}
+function renderHil(latest, time, now, live, phase, pwmLabels) {
   const r = latest?.hil_status, s = r?.v;
   const fresh = r && time >= r.ms && time - r.ms < 1500;
   if (hilOwned && (phase !== 'calibration' || !live ||
@@ -345,7 +380,8 @@ function renderHil(latest, time, now, live, phase) {
   const models = ['OK', 'moment limited', 'model not ready', 'outside CFD domain', 'non-monotonic CFD branch', 'invalid model input'];
   const inhibitions = ['waiting for valid IMU', 'sample timing fault', 'invalid actuator configuration',
     'waiting for orientation reference', 'outside control speed/ascent envelope', 'CFD unavailable', 'invalid attitude'];
-  const pulses = servo && time - servo.ms < 1000 ? 'PWM3–6: ' + [3,4,5,6].map(n => servo.v['pwm'+n+'_us']).join(' / ') + ' µs' : '';
+  const pulses = servo && time >= servo.ms && time - servo.ms < 1000 ?
+      Array.from(pwmLabels, ([field, label]) => pulseReading(label, servo.v[field])).join(' · ') : '';
   const deg = value => (value * 180 / Math.PI / 1e6).toFixed(2);
   $('hil-control').textContent = fresh && s.enabled && roll && time - roll.ms < 1000 ?
       (roll.v.active ? 'Controlling' : 'Neutral') + ' · error ' + deg(roll.v.error_urad) +
@@ -411,7 +447,8 @@ function render(force = false) {
   renderOnboard(motion, sampleStatus, sample ? 'Sample age ' + age(t - sample.ms) : '',
       observing && !snap.latest.estimate && (sample || snap.latest.estimator_status || phase !== 'landed'));
   renderPyro(snap?.latest, t);
-  const hil = renderHil(snap?.latest, t, now, live, phase);
+  const pwmLabels = renderServoMount(snap?.latest.boot, live || (!snap && mode === 'idle'));
+  const hil = renderHil(snap?.latest, t, now, live, phase, pwmLabels);
   $('clock').textContent = snap ? 'Uptime ' + uptime(snap.last.ms) : 'Uptime unavailable';
   if (snap?.last.phase === 'ascent')
     $('clock').textContent += phase !== 'ascent' ? ' · post-flight estimate' : ' · boost/coast unresolved';
@@ -469,7 +506,7 @@ function render(force = false) {
     const fragment = document.createDocumentFragment();
     for (const r of rows.sort((a, b) => a.kind.localeCompare(b.kind))) {
       const tr = document.createElement('tr');
-      for (const text of [titles[r.kind] || r.kind, reading(r, t), age(t - r.ms)]) {
+      for (const text of [titles[r.kind] || r.kind, reading(r, t, pwmLabels), age(t - r.ms)]) {
         const td = document.createElement('td');
         td.textContent = text;
         tr.append(td);

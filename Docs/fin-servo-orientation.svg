@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="612" viewBox="0 0 680 612"
+     role="img" aria-labelledby="title description" font-family="Arial, Helvetica, sans-serif">
+  <title id="title">Atlas fin and servo orientation</title>
+  <desc id="description">View from the nose toward the tail. The Atlas board normal toward PWM 3
+    points to 12 o'clock. The four fin and servo pairs are PWM 3 at 0 degrees, PWM 4 at 90 degrees
+    on the right, PWM 5 at 180 degrees at the bottom, and PWM 6 at 270 degrees on the left.
+    At all four servos, clockwise crown rotation turns the horn clockwise when viewed from above.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" markerWidth="10" markerHeight="10"
+            refX="9" refY="5" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#106b66"/>
+    </marker>
+  </defs>
+
+  <rect width="680" height="612" fill="#ffffff"/>
+  <g fill="#19343e">
+    <text x="32" y="45" font-size="31" font-weight="bold">Atlas fin and servo orientation</text>
+    <text x="33" y="73" font-size="18" fill="#445d66">Top view, looking from the nose toward the tail</text>
+  </g>
+
+  <!-- Fin positions around the airframe. -->
+  <circle cx="340" cy="284" r="80" fill="#f2f6f6" stroke="#465e68" stroke-width="2.5"/>
+  <g fill="#b7c8cd" stroke="#465e68" stroke-width="2">
+    <rect id="fin-pwm3" x="334" y="142" width="12" height="62" rx="2" fill="#b8e4dc" stroke="#106b66"/>
+    <rect id="fin-pwm4" x="420" y="278" width="62" height="12" rx="2"/>
+    <rect id="fin-pwm5" x="334" y="364" width="12" height="62" rx="2"/>
+    <rect id="fin-pwm6" x="198" y="278" width="62" height="12" rx="2"/>
+  </g>
+  <g font-size="24" font-weight="bold" fill="#19343e">
+    <text x="340" y="105" text-anchor="middle" fill="#106b66">PWM 3</text>
+    <text x="502" y="282">PWM 4</text>
+    <text x="340" y="453" text-anchor="middle">PWM 5</text>
+    <text x="178" y="282" text-anchor="end">PWM 6</text>
+  </g>
+  <g font-size="18" fill="#445d66">
+    <text x="340" y="129" text-anchor="middle">0° · Atlas board normal</text>
+    <text x="502" y="306">90°</text>
+    <text x="340" y="477" text-anchor="middle">180°</text>
+    <text x="178" y="306" text-anchor="end">270°</text>
+  </g>
+  <path d="M363 159 A127 127 0 0 1 465 261" fill="none" stroke="#106b66"
+        stroke-width="2.5" marker-end="url(#arrow)"/>
+  <text x="449" y="188" font-size="17" fill="#106b66">Clockwise order</text>
+
+  <!-- The board is seen edge-on. Its marked normal points to PWM 3. -->
+  <rect x="290" y="280" width="100" height="8" rx="1" fill="#465e68"/>
+  <path d="M340 280 V220" fill="none" stroke="#106b66" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <g text-anchor="middle">
+    <text x="340" y="313" font-size="18" font-weight="bold" fill="#19343e">Atlas board</text>
+    <text x="340" y="335" font-size="16" fill="#445d66">edge view</text>
+  </g>
+
+  <!-- Local rotation for one representative crown and horn. -->
+  <path d="M32 498 H648" stroke="#cbd7da" stroke-width="1.5"/>
+  <text x="32" y="530" font-size="21" font-weight="bold" fill="#19343e">At each servo</text>
+  <g transform="translate(59 569)">
+    <path d="M-14 14 A20 20 0 1 1 19 6" fill="none" stroke="#106b66"
+          stroke-width="2.5" stroke-linecap="round" marker-end="url(#arrow)"/>
+    <circle r="8" fill="#b7c8cd" stroke="#465e68" stroke-width="2"/>
+    <path d="M0 -7 V-3" stroke="#465e68" stroke-width="2"/>
+  </g>
+  <text x="98" y="566" font-size="20" font-weight="bold" fill="#19343e">Crown</text>
+  <text x="98" y="590" font-size="18" fill="#445d66">Clockwise</text>
+  <path d="M252 569 H301" fill="none" stroke="#106b66" stroke-width="2.5" marker-end="url(#arrow)"/>
+  <g transform="translate(360 569)">
+    <path d="M-14 14 A20 20 0 1 1 19 6" fill="none" stroke="#106b66"
+          stroke-width="2.5" stroke-linecap="round" marker-end="url(#arrow)"/>
+    <path d="M0 0 L-7 -10" stroke="#465e68" stroke-width="5" stroke-linecap="round"/>
+    <circle r="4" fill="#b7c8cd" stroke="#465e68" stroke-width="2"/>
+  </g>
+  <text x="399" y="566" font-size="20" font-weight="bold" fill="#19343e">Horn</text>
+  <text x="399" y="590" font-size="18" fill="#445d66">Clockwise from above</text>
+</svg>

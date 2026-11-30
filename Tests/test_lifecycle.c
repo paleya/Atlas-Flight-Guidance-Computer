@@ -133,6 +133,9 @@ void test_runtime_resilience(void) {
     app_init();
     Record boot, row;
     CHECK(read_latest(BOOT, &boot) && (uint32_t)boot.value[2] == 0xa5000000u);
+    char boot_csv[LINE_CAPACITY];
+    CHECK(record_csv(&boot, boot_csv, sizeof boot_csv) &&
+          strstr(boot_csv, "fin0_pwm=3 fin90_pwm=4 fin180_pwm=5 fin270_pwm=6 crown_cw_horn_dir=1"));
     CHECK(!read_latest((Kind)-1, &row) && !read_latest(KIND_COUNT, &row));
     CHECK(!read_latest(BOOT, NULL) && !take_log_record(NULL));
     publish(NULL); publish_pressure(NULL); submit_flight_motion(NULL);

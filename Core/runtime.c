@@ -268,7 +268,14 @@ void app_init(void) {
         Error_Handler();
     }
     serial_begin();
-    Record boot = {.kind = BOOT, .value = {1, ATLAS_GROUND, (int32_t)reset_flags}};
+    Record boot = {.kind = BOOT, .value = {
+        1, ATLAS_GROUND, (int32_t)reset_flags,
+#if !ATLAS_GROUND
+        /* PWM outputs at 0, 90, 180 and 270 degrees clockwise from the Atlas board
+           normal, looking nose to tail. A clockwise crown turns the horn clockwise (+1). */
+        3, 4, 5, 6, 1,
+#endif
+    }};
     publish(&boot);
 }
 static void publish_flight_status(void) {

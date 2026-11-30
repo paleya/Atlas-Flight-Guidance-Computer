@@ -10,7 +10,8 @@ typedef struct {
 /* Schema 1 preserves sensor register/report axes, SH-2 quaternion order and
  * receiver N/E/D components. Desktop body-axis projections use Core/BOARD.md. */
 static const Schema schema[KIND_COUNT] = {
-    [BOOT] = {"boot", {"schema", "role", "reset_flags"}},
+    [BOOT] = {"boot", {"schema", "role", "reset_flags", "fin0_pwm", "fin90_pwm",
+                       "fin180_pwm", "fin270_pwm", "crown_cw_horn_dir"}},
     [IMU] = {"lsm6", {"temp_raw", "gx_raw", "gy_raw", "gz_raw", "ax_raw", "ay_raw", "az_raw", "sample_us32"}},
     [HIGH_G] = {"adxl375", {"ax_raw", "ay_raw", "az_raw", "read_count", "overrun_reads", "archive_only"}},
     [MAGNETIC] = {"mmc5983", {"mx_raw", "my_raw", "mz_raw", "archive_only"}},

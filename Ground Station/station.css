@@ -335,6 +335,10 @@ canvas {
   color: #69807b;
 }
 
+.servo-inputs { flex-wrap: wrap; }
+.servo-inputs label { flex-basis: 5rem; }
+.servo-inputs label:first-child { flex-basis: 9rem; }
+
 .inputs input, .inputs select {
   display: block;
   width: 100%;

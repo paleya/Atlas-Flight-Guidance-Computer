@@ -21,6 +21,14 @@ The board reference is the locally supplied `Atlas-Flight-Guidance-Computer/Atla
 
 The RFD900x uses frequency hopping and GFSK modulation in the 902–928 MHz range. The directory name `LoRa` follows the specified project layout. The NEO-M9N reports heading of motion, which is distinct from airframe attitude. [RFDesign x-series datasheet](https://files.rfdesign.com.au/Files/documents/x%20Series%20Datasheet%20V2.0.pdf) · [u-blox integration manual](https://content.u-blox.com/sites/default/files/NEO-M9N_Integrationmanual_UBX-19014286.pdf)
 
+## Fin and servo orientation
+
+Look from the nose toward the tail. The normal to the Atlas board that points toward the PWM 3 fin defines 0° at 12 o'clock. Mounting angles increase clockwise around the airframe in 90° steps. At each of the four servos, a clockwise turn of the crown turns the horn clockwise in this top view.
+
+![Top view of the fin and servo pairs. PWM 3 is at 12 o'clock (0°), PWM 4 at 3 o'clock (90°), PWM 5 at 6 o'clock (180°), and PWM 6 at 9 o'clock (270°).](../Docs/fin-servo-orientation.svg)
+
+The ground station reads these assignments and the crown-to-horn direction from the recorder's boot record. [Boot record fields](../Logging/FORMAT.md#fin-mounting-in-the-boot-record)
+
 ## Body axes
 
 Atlas uses a fixed, right-handed body frame. An ordered body vector has components **[X, Y, Z]**. The reference is the fin's nominal plane.

@@ -18,6 +18,20 @@ sessions, new starts return `HIL_SESSION_LIMIT`; old IDs cannot restart a sessio
 The [resilience audit](../Docs/Resilience-Audit.md) documents fault handling,
 verification and limits, including the legacy protocol's lack of authentication.
 
+## Fin mounting in the boot record
+
+The recorder declares its installation once per boot. Looking from nose to tail, the Atlas board normal toward the reference fin defines 0°. Each field identifies the PCB output connected to the fin at that clockwise angle.
+
+| Boot field | Recorder value |
+| --- | --- |
+| `fin0_pwm` | 3 |
+| `fin90_pwm` | 4 |
+| `fin180_pwm` | 5 |
+| `fin270_pwm` | 6 |
+| `crown_cw_horn_dir` | +1 for a clockwise horn turn when the crown turns clockwise. −1 denotes a counterclockwise horn turn in the same top view. |
+
+The ground role reports zero in these fields. Earlier boot records omit them. The dashboard labels pulse readbacks by mounting angle when the session contains all four assignments. The mechanical direction and the electrical pulse-to-roll calibration are independent. [Mounting diagram](../Core/BOARD.md#fin-and-servo-orientation)
+
 ## Roll-control diagnostics
 
 The recorder adds three 10 Hz SD record kinds after the existing schema IDs.
@@ -270,7 +284,7 @@ The `pps` record also appends `imu_tick`, captured on the PPS edge.
 
 ### Sensor and body coordinates
 
-Body vectors in Atlas use **X along the reference fin span, Y along the body toward the nose, and Z along X × Y**, normal to the fin. The recorder, radio mirror and existing CSV files carry the original device components. The ground station derives a separate body-frame table with each row's own sample uptime. Schema 1 omits a mounting identifier, so this view assumes the illustrated Atlas installation. [Axis signs and per-device mounting](../Core/BOARD.md#body-axes)
+Body vectors in Atlas use **X along the reference fin span, Y along the body toward the nose, and Z along X × Y**, normal to the fin. The recorder, radio mirror and existing CSV files carry the original device components. The ground station derives a separate body-frame table with each row's own sample uptime. Schema 1 omits a sensor mounting identifier, so this view assumes the illustrated sensor installation. [Axis signs and per-device mounting](../Core/BOARD.md#body-axes)
 
 | Data | Frame and units in the ground station |
 | --- | --- |

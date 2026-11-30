@@ -51,6 +51,12 @@ Object.defineProperty(globalThis,"navigator",{configurable:true,value:{serial:{r
 byId("series").value="relative";
 await import("../Ground Station/station.mjs");
 globalThis.setInterval=realInterval;
+const mountFields = 'fin0_pwm=3 fin90_pwm=4 fin180_pwm=5 fin270_pwm=6 crown_cw_horn_dir=1';
+const pwmChannels = [3, 4, 5, 6];
+const mountLabels = prefix => pwmChannels.map(ch => byId(prefix + ch).textContent);
+const expectedMount = ['PWM 3 (0°)', 'PWM 4 (90°)', 'PWM 5 (180°)', 'PWM 6 (270°)'];
+assert.deepEqual(mountLabels('servo-option-'), expectedMount);
+assert.match(byId('servo-mount').textContent, /Reference mounting angles/);
 await byId("connect").onclick();
 assert.ok(controls.find(b=>b.dataset.cmd==="TIME").disabled);
 async function receive(payload) {
@@ -167,7 +173,11 @@ function checkObservations(i) {
       break;
   }
 }
-await receive("D1,1,5,,calibration,boot,schema=1 role=0");
+await receive("D1,1,5,,calibration,boot,schema=1 role=0 " + mountFields);
+assert.deepEqual(mountLabels('servo-option-'), expectedMount);
+assert.deepEqual(mountLabels('hil-mount-'), expectedMount);
+assert.match(byId('servo-mount').textContent, /Recorded mounting angles.*clockwise crown turn moves each horn clockwise/);
+assert.deepEqual(pwmChannels.map(ch => byId('hil-dir' + ch).value), ['0', '0', '0', '0']);
 const pad = controls.find(b => b.dataset.cmd === "PAD");
 assert.equal(pad.disabled, true);
 await receive("G1,1,0,0,0,1,100");
@@ -333,6 +343,25 @@ assert.match(byId("notice").textContent, /no complete measurement records/);
 assert.equal(byId("vectors").hidden, true);
 assert.equal(byId("coords").textContent, "—");
 const csvHeader = "sequence,uptime_ms,utc_ms,phase,record,measurements\n";
+const servoSample = '2,50,,calibration,servo_output,pwm6_us=1606 pwm4_us=1504 pwm3_us=1503 pwm5_us=1505 target4_urad=17500\n';
+const openMount = fields => openCsv('servo.csv', csvHeader + '1,5,,calibration,boot,schema=1 ' + fields + '\n' + servoSample);
+await openMount('role=0 ' + mountFields);
+assert.equal(byId('hil-control').textContent,
+    'PWM 3 (0°) 1503 µs · PWM 4 (90°) 1504 µs · PWM 5 (180°) 1505 µs · PWM 6 (270°) 1606 µs');
+const servoReading = byId('readings').children[0].children.find(row => row.children[0].textContent.includes('actuator output'));
+assert.match(servoReading.children[1].textContent, /PWM 6 \(270°\) 1606 µs/);
+assert.match(servoReading.children[1].textContent, /target4_urad=17500/);
+// Use the installation in the selected recording even if it differs from the reference.
+await openMount('role=0 fin0_pwm=4 fin90_pwm=3 fin180_pwm=5 fin270_pwm=6 crown_cw_horn_dir=-1');
+assert.deepEqual(mountLabels('servo-option-'), ['PWM 3 (90°)', 'PWM 4 (0°)', 'PWM 5 (180°)', 'PWM 6 (270°)']);
+assert.match(byId('servo-mount').textContent, /moves each horn counterclockwise/);
+for (const fields of ['role=0', 'role=0 fin0_pwm=3', 'role=0 ' + mountFields.replace('fin90_pwm=4', 'fin90_pwm=3'),
+                      'role=1 ' + mountFields]) {
+  await openMount(fields);
+  assert.deepEqual(mountLabels('servo-option-'), ['PWM 3', 'PWM 4', 'PWM 5', 'PWM 6']);
+  assert.match(byId('servo-mount').textContent, /unavailable/);
+  assert.equal(byId('hil-control').textContent, 'PWM 3 1503 µs · PWM 4 1504 µs · PWM 5 1505 µs · PWM 6 1606 µs');
+}
 const beforeDamage = "1,0,,calibration,boot,schema=1\n";
 const afterDamage = "3,1000,,calibration,sd,file_rows=2\n";
 const longRow = "2,500,,calibration,sd,file_rows=" + "9".repeat(4096);
