@@ -39,5 +39,8 @@ typedef struct {
     bool valid, have_pad_msl, faulted;
 } EstimatorControlSample;
 bool estimator_control_sample(EstimatorControlSample *sample);
+/* Motion owner. The last fault: reason, detail, samples processed since the reset before it,
+ * its sample time (us) and how many faults since power-on. Reason codes: see onboard.c. */
+void estimator_last_fault(uint32_t out[5]);
 /* Calibration command, applied after the next successful pad alignment. */
 bool estimator_initial_state(const int32_t position_velocity_mm[6]);

@@ -68,7 +68,9 @@ static void report_estimate(void) {
     r.value[6]=sample.valid; r.value[7]=sample.valid && sample.motion.angular_acceleration_valid;
     r.value[8]=(int32_t)sample.time_us; publish(&r);
     flight_roll_report();
-    r=(Record){.kind=ESTIMATOR_TIMING,.value={(int32_t)s.worst_step_us,(int32_t)s.worst_replay_us}};
+    uint32_t last[5]; estimator_last_fault(last);
+    r=(Record){.kind=ESTIMATOR_TIMING,.value={(int32_t)s.worst_step_us,(int32_t)s.worst_replay_us,
+        (int32_t)last[4],(int32_t)last[0],(int32_t)last[1],(int32_t)last[2],(int32_t)last[3]}};
     publish(&r);
 }
 static void poll_high_g(bool *available, SensorReadMode mode) {

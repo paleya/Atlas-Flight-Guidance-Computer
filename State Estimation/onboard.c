@@ -25,6 +25,21 @@ static float high_g[3], magnetic[3], pressure_pa, temperature_k;
 static uint32_t high_g_us, magnetic_us, pressure_us;
 static bool have_high_g, have_magnetic, have_pressure, magnetic_pending, fault;
 static bool bench_alignment;
+/* Why the estimator last declared a fault, kept across resets so it can still be read and
+ * logged afterwards. Reason: 1 a sample was missed, 2 an IMU sample was out of range, 3 the
+ * interval between IMU samples was outside 0.5..1.5 ms, 10 + the filter's result code when its
+ * prediction failed (12 invalid input, 14 stale, 17 numeric: state or covariance check).
+ * Detail: samples missed, or the sample interval in microseconds. */
+static uint32_t fault_reason, fault_detail, fault_samples, fault_time_us, fault_count;
+static void set_fault(uint32_t reason, uint32_t detail, uint32_t time_us) {
+    if (!fault) {
+        fault_reason=reason; fault_detail=detail; fault_samples=status.samples; fault_time_us=time_us; fault_count++;
+    }
+    fault=true;
+}
+void estimator_last_fault(uint32_t out[5]) {
+    out[0]=fault_reason; out[1]=fault_detail; out[2]=fault_samples; out[3]=fault_time_us; out[4]=fault_count;
+}
 static uint32_t previous_imu_us;
 static bool have_imu_time;
 typedef struct {
@@ -86,7 +101,7 @@ void estimator_gap(uint32_t missed) {
     status.missed_samples+=missed;
     /* No FIFO sample exists to reconstruct a missed interval. Never silently
      * integrate a repeated register value. Pre-launch alignment restarts. */
-    if (navigation.filter.aligned) fault=true;
+    if (navigation.filter.aligned) set_fault(1,missed,previous_imu_us);
     else navigation.alignment=(EskfAlignment){0};
     taskENTER_CRITICAL();
     output_status.missed_samples=status.missed_samples;
@@ -116,7 +131,7 @@ void estimator_step(const Record *raw, uint32_t us, Phase phase) {
     for (unsigned i=1;i<=3;i++)
         raw_valid=raw_valid && raw->value[i]>INT16_MIN && raw->value[i]<INT16_MAX;
     if (!raw_valid || (have_imu_time && (elapsed<500u || elapsed>1500u))) {
-        if (navigation.filter.aligned) fault=true;
+        if (navigation.filter.aligned) set_fault(raw_valid ? 3u : 2u,elapsed,us);
         else navigation.alignment=(EskfAlignment){0};
     }
     previous_imu_us=us; have_imu_time=true;
@@ -159,7 +174,7 @@ void estimator_step(const Record *raw, uint32_t us, Phase phase) {
         }
     } else if (!fault) {
         EskfResult r=nav_predict(&navigation,us,&imu);
-        if (r!=ESKF_OK) fault=true;
+        if (r!=ESKF_OK) set_fault(10u+(uint32_t)r,elapsed,us);
         if (!fault && pressure_pending) {
             if (us-pressure_us<=100000u) result(0,nav_baro_qualified(&navigation,pressure_pa,pressure_trusted));
             else status.invalid[0]++;
