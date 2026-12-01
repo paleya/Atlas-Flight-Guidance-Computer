@@ -89,6 +89,7 @@ void flight_actuator_service(uint32_t us) {
     servo_pwm_write(output->pwm_us,us);
 }
 void flight_roll_fault(void) {
+    if (hil_ride_through()) return; /* Rate-only HIL session: counted there, outputs kept. */
     taskENTER_CRITICAL(); bench.pending=false; taskEXIT_CRITICAL();
     for (unsigned i=0;i<4;i++) bench_angles[i]=0.0f;
     hil_fault(); hil_selected=false;

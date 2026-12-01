@@ -24,6 +24,9 @@ const char *hil_request(HilOperation op,uint32_t id,uint32_t value,const int32_t
 bool hil_enabled(void);
 void hil_reset(void);
 void hil_fault(void);
+/* Motion owner, on a late/missed sample: true when the active session is a rate-only one that
+ * carries on (ATLAS_HIL_ADRC, real IMU, stop-the-roll law). False: apply the full fault. */
+bool hil_ride_through(void);
 bool hil_step(uint32_t time_us,const EstimatorControlSample *sample,const RollConfig *flight_config,RollOutput *output);
 void hil_report(void);
 float hil_integral(void); /* Motion-owner telemetry only. */

@@ -16,6 +16,8 @@ set(units
     "State Estimation/replay_async.c"
     "State Estimation/kinematics.c"
     "Control Algorithm/roll.c" "Control Algorithm/cfd.c" "Control Algorithm/roll_flight.c" "Control Algorithm/servo_pwm.c" "Control Algorithm/hil.c"
+    "Control Algorithm/roll_adrc.c" "Control Algorithm/adrc/atlas_attitude_controller.c"
+    "Control Algorithm/adrc/atlas_fin_control.c" "Control Algorithm/adrc/atlas_fin_model.c"
     LoRa/link.c LoRa/commands.c LoRa/frame.c LoRa/radio_status.c
     Interface/analog.c Interface/rail_check.c Interface/buzzer.c Interface/serial.c Interface/camera.c
     Interface/pyro_hw.c Interface/pyro_service.c Interface/continuity.c "Flight State Control/pyro.c"
@@ -40,10 +42,16 @@ set_property(SOURCE "${atlas_root}/Core/dfu.c" APPEND PROPERTY COMPILE_OPTIONS
     "$<$<C_COMPILER_ID:GNU>:-mgeneral-regs-only>"
     "$<$<C_COMPILER_ID:Clang,ARMClang,AppleClang>:-mno-implicit-float>")
 set(dirs Core Helpers Interface Sensors Sensors/BNO085 Sensors/BNO085/SH2 LoRa Logging
-    Logging/FatFs "Ground Station" "Flight State Control" "State Estimation" "Control Algorithm")
+    Logging/FatFs "Ground Station" "Flight State Control" "State Estimation" "Control Algorithm" "Control Algorithm/adrc")
 list(TRANSFORM dirs PREPEND "${atlas_root}/")
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${dirs})
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_GROUND=$<STREQUAL:${ATLAS_ROLE},ground>")
+# HIL sessions run the attitude + ADRC law (Control Algorithm/roll_adrc.c); flight keeps roll_step().
+option(ATLAS_HIL_ADRC "HIL runs the ADRC roll law and a closed-loop synthetic plant" ON)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_HIL_ADRC=$<BOOL:${ATLAS_HIL_ADRC}>")
+# Standalone hand-roll demonstration: the session starts by itself at power-on. NOT FOR FLIGHT.
+option(ATLAS_ROLL_DEMO "Start the ADRC roll demonstration by itself at power-on (not for flight)" OFF)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_ROLL_DEMO=$<BOOL:${ATLAS_ROLL_DEMO}>")
 target_compile_definitions(stm32cubemx INTERFACE HSE_VALUE=8000000UL)
 target_link_libraries(${CMAKE_PROJECT_NAME} m)
 set_source_files_properties("${atlas_root}/State Estimation/eskf.c"

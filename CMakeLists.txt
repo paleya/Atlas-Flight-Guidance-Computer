@@ -29,6 +29,13 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_include_directories(hil_tests PRIVATE Tests/host Core Interface "Flight State Control")
     target_link_libraries(hil_tests PRIVATE roll_core)
     add_test(NAME hardware_in_loop COMMAND hil_tests)
+    add_executable(hil_adrc_tests Tests/test_hil_adrc.c "Control Algorithm/roll_flight.c" "Control Algorithm/hil.c"
+        "Control Algorithm/roll_adrc.c" "Control Algorithm/adrc/atlas_attitude_controller.c"
+        "Control Algorithm/adrc/atlas_fin_control.c" "Control Algorithm/adrc/atlas_fin_model.c")
+    target_include_directories(hil_adrc_tests PRIVATE Tests/host Core Interface "Flight State Control" "Control Algorithm/adrc")
+    target_compile_definitions(hil_adrc_tests PRIVATE ATLAS_HIL_ADRC=1)
+    target_link_libraries(hil_adrc_tests PRIVATE roll_core)
+    add_test(NAME hardware_in_loop_adrc COMMAND hil_adrc_tests)
     add_executable(pyro_service_tests Tests/test_pyro_service.c Interface/pyro_service.c "Flight State Control/pyro.c")
     target_include_directories(pyro_service_tests PRIVATE Tests/host Core Interface "Flight State Control")
     add_test(NAME hil_deployment_interlock COMMAND pyro_service_tests)
