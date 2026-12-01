@@ -102,11 +102,32 @@
 <label><span id="hil-mount-4">PWM 4</span> positive roll<select id="hil-dir4"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label>
 <label><span id="hil-mount-5">PWM 5</span> positive roll<select id="hil-dir5"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label>
 <label><span id="hil-mount-6">PWM 6</span> positive roll<select id="hil-dir6"><option value="0">Choose direction</option><option value="1">Increasing pulse (+1)</option><option value="-1">Decreasing pulse (−1)</option></select></label></div>
-<div class="control-row"><button data-cmd="HIL_START" aria-describedby="hil-status hil-availability hil-command-error" disabled>Start HIL</button><button data-cmd="HIL_SET" disabled>Apply airspeed / altitude</button></div>
-<div class="control-row"><button data-cmd="HIL_REF" disabled>Capture current orientation</button><button data-cmd="HIL_STOP" class="stop" disabled>Stop HIL / neutral</button></div>
+<div class="inputs">
+<label>Sensor source<select id="hil-source"><option value="imu">Real IMU (hand rotation)</option><option value="synthetic">Synthetic sensor</option></select></label>
+<label>Sensor fault<select id="hil-condition" disabled><option value="clean">Clean baseline</option><option value="noise">Added noise</option><option value="spikes">Isolated spikes</option><option value="dropout">Temporary dropout</option><option value="mixed">Noise, spikes &amp; dropouts</option></select></label>
+<label>Demanded angle profile<select id="hil-profile"><option value="steady">Hold constant</option><option value="step">Step</option><option value="ramp">Ramp up &amp; down</option><option value="sine">Sine wave</option></select></label></div>
+<div class="inputs">
+<label><span id="hil-angle-label">Demanded angle</span> <span>°</span><input id="hil-angle" type="number" min="-90" max="90" step="0.1" value="0"></label>
+<label id="hil-base-wrap" hidden>Start angle <span>°</span><input id="hil-base-angle" type="number" min="-90" max="90" step="0.1" value="0"></label>
+<label id="hil-period-wrap" hidden>Cycle period <span>s</span><input id="hil-period" type="number" min="1" max="120" step="0.5" value="8"></label>
+<label id="hil-rate-wrap" hidden>Ramp rate <span>°/s</span><input id="hil-ramp-rate" type="number" min="0.5" max="180" step="0.5" value="5"></label></div>
+<div class="control-row"><button data-cmd="HIL_START" aria-describedby="hil-status hil-availability hil-command-error" disabled>Start HIL</button><button data-cmd="HIL_SET" disabled>Apply airspeed / altitude</button><button data-cmd="HIL_SCENARIO" disabled>Apply scenario</button></div>
+<div class="control-row"><button data-cmd="HIL_REF" disabled>Capture / restart reference</button><button data-cmd="HIL_STOP" class="stop" disabled>Stop HIL / neutral</button></div>
 <p id="hil-availability" class="muted" role="status">Waiting for the live dashboard and flight-computer status.</p>
 <p id="hil-command-error" role="status" hidden></p>
-<p id="hil-status" role="status">Waiting for HIL status</p><p id="hil-readback" class="muted"></p><p id="hil-control" class="muted"></p>
+<p id="hil-status" role="status">Waiting for HIL status</p><p id="hil-readback" class="muted"></p>
+<p id="hil-scenario-state" class="muted"></p>
+<dl class="hil-angles" aria-label="Demanded angle, sensor reading, and servo horn commands">
+<div><dt>Demanded angle</dt><dd id="hil-demand">—</dd></div>
+<div><dt>Sensor reading</dt><dd id="hil-measured">—</dd></div>
+<div><dt>Fin command · <span id="hil-fin-label-3">PWM 3</span></dt><dd id="hil-fin-3">—</dd></div>
+<div><dt>Fin command · <span id="hil-fin-label-4">PWM 4</span></dt><dd id="hil-fin-4">—</dd></div>
+<div><dt>Fin command · <span id="hil-fin-label-5">PWM 5</span></dt><dd id="hil-fin-5">—</dd></div>
+<div><dt>Fin command · <span id="hil-fin-label-6">PWM 6</span></dt><dd id="hil-fin-6">—</dd></div>
+</dl>
+<div class="hil-trace-wrap"><div class="hil-trace-key"><span class="demand-key">Demanded angle</span><span class="sensor-key">Sensor reading</span><span class="fin-key">Fin command</span></div><canvas id="hil-trace" class="hil-trace" aria-label="Demanded angle, sensor reading, and fin command in degrees over time"></canvas></div>
+<p class="muted">The captured orientation defines 0° roll. Demanded angle, sensor reading, and fin command are shown separately so you can compare them with physical fin movement. Each fin command is the servo horn angle after travel and rate limits. Physical position is observed at the fin.</p>
+<p id="hil-control" class="muted"></p>
 <p class="muted">Hold still for alignment after Start; wait for Ready before moving. Keep this page in the foreground. Stop, link timeout (2 s) or a sensor fault returns all channels to 1520 µs. CFD coverage: 50–320 m/s, 100–1400 m MSL; unsupported or non-monotonic points stay neutral. Travel and direction changes require a new session.</p>
 </div></section>
 <section class="panel controls"><div class="panel-head"><h2>Servo and initial state</h2><span class="muted">Calibration</span></div>

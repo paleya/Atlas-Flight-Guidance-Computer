@@ -507,7 +507,26 @@ footer {
 }
 /* HIL is deliberately distinct from live flight navigation. */
 .hil-panel { grid-column: 1 / -1; }
+.hil-angles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 12px;
+  background: #f3f5f3;
+  border-radius: 5px;
+}
+.hil-angles dt { font-size: 12px; color: var(--sub); }
+.hil-angles dd { margin: 4px 0 0; font-size: 20px; font-variant-numeric: tabular-nums; }
 .test-receipts { grid-column: 1 / -1; }
 .test-receipts .scroll { max-height: 19rem; }
 .test-receipts td:last-child { white-space: normal; }
 .hil-banner { padding: 14px 18px; margin: 12px 0; border: 1px solid #c89738; background: #fff4d6; color: #59400d; border-radius: 8px; }
+
+.hil-trace-wrap { background: #23383c; border-radius: 6px; padding: 10px 12px; color: #e4eeeb; }
+.hil-trace-key { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12px; margin-bottom: 6px; }
+.hil-trace-key span::before { content: ""; display: inline-block; width: 14px; margin-right: 5px; vertical-align: middle; }
+.demand-key::before { border-top: 2px dashed #9cd3f5; }
+.sensor-key::before { border-top: 3px solid #ffc369; }
+.fin-key::before { border-top: 2px solid #8ce5ad; }
+.hil-trace { display: block; width: 100%; height: 150px; }

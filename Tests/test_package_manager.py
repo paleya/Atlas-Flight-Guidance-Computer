@@ -14,6 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "Tools"))
 import package_files as files
+import project_build
 import usb_upload as usb
 import windows_usb
 from windows_usb import UsbBoard
@@ -295,6 +296,72 @@ class DesktopPackages(unittest.TestCase):
              patch.object(windows_usb, "_com_port", side_effect=lambda instance: ports.get(instance, "")):
             self.assertEqual(windows_usb.connected_boards(), [UsbBoard("111111111111", "USB(2)", "COM4", "flight"),
                              UsbBoard("222222222222", "USB(1)", "COM12", "ground"), UsbBoard("444444444444", "USB(3)")])
+
+
+    def test_complete_project_builds_both_roles_at_arbitrary_path_and_uploads(self):
+        project = self.root / "moved checkout with spaces"
+        (project / "Core").mkdir(parents=True)
+        (project / "CMakeLists.txt").write_text("project(atlas_fixture)\n")
+        (project / "Core/application.cmake").write_text("# fixture\n")
+        (project / "Core/arm.cmake").write_text("# arm\n")
+        stale_cache = project / "build/package-manager/recorder/CMakeCache.txt"
+        stale_cache.parent.mkdir(parents=True)
+        stale_cache.write_text("CMAKE_HOME_DIRECTORY:INTERNAL=/old/path\nCMAKE_GENERATOR:INTERNAL=Ninja\nATLAS_ROLE:STRING=recorder\n")
+
+        invocations = []
+        fake_tools = {
+            "cmake": "cmake",
+            "generator": "Ninja",
+            "make_program": "ninja",
+            "arm_gcc": "arm-none-eabi-gcc",
+            "python": sys.executable,
+            "env": dict(os.environ),
+        }
+
+        def fake_cmake(args, **kwargs):
+            invocations.append((args, kwargs.get("cwd")))
+            if "-S" in args:
+                bdir = Path(args[args.index("-B") + 1])
+                if bdir.name == "recorder":
+                    self.assertNotIn("/old/path", stale_cache.read_text() if stale_cache.exists() else "")
+                bdir.mkdir(parents=True, exist_ok=True)
+                role_arg = next(a for a in args if a.startswith("-DATLAS_ROLE=")).split("=", 1)[1]
+                (bdir / "CMakeCache.txt").write_text(
+                    f"CMAKE_HOME_DIRECTORY:INTERNAL={project}\nCMAKE_GENERATOR:INTERNAL=Ninja\nATLAS_ROLE:STRING={role_arg}\n"
+                )
+            elif "--build" in args:
+                self.assertIn("--clean-first", args)
+                bdir = Path(args[args.index("--build") + 1])
+                atlas_role = "recorder" if bdir.name == "recorder" else "ground"
+                pkg_role = "flight" if atlas_role == "recorder" else "ground"
+                stamp = fw.SOURCE_MARK + fw.source_fingerprint(project).encode() + b"\0"
+                fixture(bdir, pkg_role, extra=stamp)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(project_build, "find_toolchain", return_value=fake_tools),              patch.object(project_build.subprocess, "run", side_effect=fake_cmake):
+            for role, expected_atlas_role in (("flight", "recorder"), ("ground", "ground")):
+                with self.subTest(role=role):
+                    package = files.load_package(project, role, "project", project)
+                    self.assertEqual(package.report["SourceStatus"], "Match")
+                    self.assertEqual(package.report["Role"], role)
+                    cfg_args, cfg_cwd = invocations[-2]
+                    self.assertEqual(Path(cfg_cwd), project)
+                    self.assertIn(f"-DATLAS_ROLE={expected_atlas_role}", cfg_args)
+                    bench = UsbBench(self.root, role)
+                    with bench.simulate_hardware():
+                        serial = usb.upload_package(package, project, bench.cdc, bench.cli,
+                                                    package.report["HexSha256"].upper(), True, lambda _: None)
+                    self.assertEqual(serial, bench.dfu.serial)
+                    (_, written), = bench.writes
+                    self.assertEqual(written, package.files[package.report["Image"]])
+
+        # Build failure reports cleanly and non-project folders are rejected.
+        with self.assertRaisesRegex(ValueError, "CMakeLists.txt"):
+            files.load_package(self.root, "flight", "project", self.root / "empty")
+        with patch.object(project_build, "find_toolchain", return_value=fake_tools),              patch.object(project_build.subprocess, "run",
+                          return_value=subprocess.CompletedProcess(["cmake"], 1, "", "compiler error")):
+            with self.assertRaisesRegex(RuntimeError, "compiler error"):
+                files.load_package(project, "flight", "project", project)
 
     def test_window_controls_export_reopen_reject_and_recover(self):
         try:

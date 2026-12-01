@@ -9,3 +9,5 @@ onboard.mjs
 simulator.html
 simulator.css
 simulator.mjs
+sensor-scenarios.mjs
+device-tilt.mjs

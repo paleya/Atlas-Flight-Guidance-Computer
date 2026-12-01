@@ -21,6 +21,14 @@ static bool number(const char **p, uint64_t limit, uint64_t *out) {
     *p = s;
     return true;
 }
+static bool signed_number(const char **p, uint64_t limit, int32_t *out) {
+    bool negative = **p == '-';
+    if (negative) (*p)++;
+    uint64_t n;
+    if (!number(p, limit, &n)) return false;
+    *out = negative ? -(int32_t)n : (int32_t)n;
+    return true;
+}
 bool command_parse(const char *p, Command *out) {
     uint64_t id, value = 0, duration = 0;
     int32_t args[6]={0};
@@ -52,6 +60,23 @@ bool command_parse(const char *p, Command *out) {
         args[0]=(int32_t)n;
         if (!number(&p,2200000,&n) || *p) return false;
         args[1]=(int32_t)n;
+    } else if (!strncmp(p,"HIL_SCENARIO,",13)) {
+        action=CMD_HIL_SCENARIO; p+=13; uint64_t n; int32_t s32;
+        if (!number(&p,2147483647,&value) || !value || *p++!=',') return false;
+        if (!number(&p,1,&n) || *p++!=',') return false;
+        args[0]=(int32_t)n;
+        if (!number(&p,4,&n) || *p++!=',') return false;
+        args[1]=(int32_t)n;
+        if (!number(&p,3,&n) || *p++!=',') return false;
+        args[2]=(int32_t)n;
+        if (!signed_number(&p,90000,&args[3]) || *p++!=',') return false;
+        if (!number(&p,120000,&n) || *p++!=',') return false;
+        args[4]=(int32_t)n;
+        if ((args[2]==1 || args[2]==3) && args[4]<1000) return false;
+        if (!number(&p,180000,&n) || *p++!=',') return false;
+        if (args[2]==2 && n<500) return false;
+        if (!signed_number(&p,90000,&s32) || *p) return false;
+        args[5] = args[2]==2 ? (int32_t)n : s32;
     } else if (!strncmp(p,"HIL_REF,",8) || !strncmp(p,"HIL_PING,",9)) {
         bool reference=p[4]=='R'; action=reference ? CMD_HIL_REFERENCE : CMD_HIL_KEEPALIVE;
         p+=reference ? 8 : 9;

@@ -14,7 +14,7 @@ from usb_dialog import UsbUploadDialog
 
 
 BOARDS = {"Flight computer": "flight", "Ground station": "ground"}
-INPUTS = {"Package folder": "folder", "Compiled files": "build", "Package ZIP": "zip"}
+INPUTS = {"Package folder": "folder", "Compiled files": "build", "Package ZIP": "zip", "Complete Project": "project"}
 SOURCE_TEXT = {
     "Match": "The embedded source fingerprint matches this project.",
     "Changed": "The embedded source fingerprint differs from this project.",
@@ -129,7 +129,8 @@ class PackageManager:
         review.grid(row=3, column=0, sticky="ew")
         review.columnconfigure(0, weight=1)
         ttk.Label(review, textvariable=self.title, style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        self.button(review, "Review again", self.review).grid(row=0, column=1, sticky="e")
+        self.review_button = self.button(review, "Review again", self.review)
+        self.review_button.grid(row=0, column=1, sticky="e")
         self.summary_label = ttk.Label(review, textvariable=self.summary, style="Note.TLabel", wraplength=660)
         self.summary_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 7))
 
@@ -204,24 +205,34 @@ class PackageManager:
                 if kit.is_file():
                     self.input_kind.set("Package ZIP")
                     self.locations[(None, "zip")] = str(kit)
+                elif ((self.project / "CMakeLists.txt").is_file()
+                      and (self.project / "Core/application.cmake").is_file()):
+                    self.input_kind.set("Complete Project")
         self.select_input()
 
     def select_input(self):
         role, kind = self.key()
+        self.review_button.configure(text="Build & review" if kind == "project" else "Review again")
         default = "" if kind == "zip" else str(default_folder(self.project, role, kind))
-        self.path.set(self.locations.get(self.key(), default))
+        self.path.set(str(self.project) if kind == "project" else self.locations.get(self.key(), default))
         self.review()
 
-    def choose_project(self):
+    def choose_project(self, preserve_input=False):
         picked = filedialog.askdirectory(parent=self.window, title="Choose the Atlas project folder",
                                          initialdir=self.project, mustexist=True)
         if picked:
             self.project = Path(picked)
             self.project_text.set(str(self.project))
             self.locations.clear()
-            self.project_default()
+            if preserve_input:
+                self.select_input()
+            else:
+                self.project_default()
 
     def browse(self):
+        if self.key()[1] == "project":
+            self.choose_project(preserve_input=True)
+            return
         if self.key()[1] == "zip":
             self.open_zip()
             return
@@ -317,8 +328,12 @@ class PackageManager:
             self.title.set("Input not found")
             self.summary.set("Choose another folder or ZIP with Browse, or change the project folder.")
             return
-        self.title.set("Reviewing files…")
-        self.summary.set("Checking the package and its source information.")
+        if kind == "project":
+            self.title.set("Building Complete Project…")
+            self.summary.set(f"Compiling {self.board.get()} firmware from {path}…")
+        else:
+            self.title.set("Reviewing files…")
+            self.summary.set("Checking the package and its source information.")
         self.run(lambda: load_package(self.project, role, kind, path), self.reviewed, self.review_failed)
 
     def review_failed(self, error):

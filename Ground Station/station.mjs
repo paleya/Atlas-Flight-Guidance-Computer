@@ -14,12 +14,15 @@ let closingPort = null, openingPort = null, leavingStation = false;
 let recovered = false, lastDraw = '', bridge = null;
 let writing = null;
 let hilOwned = 0, hilStartedAt = 0, hilSeen = false, hilLastPing = 0, hilReportAt = null;
+const hilTrace = [];
+let hilTraceSession = 0, hilTraceLastMs = -1;
 const titles = {
   estimated_motion: 'ESKF position, velocity and acceleration · NED',
   estimated_polar: 'ESKF polar vectors · SI / radians',
   estimated_angular: 'ESKF angular motion · MARC body axes',
   pyro_status: 'Deployment controller',
   hil_status: 'HIL bench session · simulated scenario',
+  hil_scenario: 'HIL bench scenario',
   roll_control: 'Roll controller',
   servo_output: 'PWM3–6 actuator output',
   apogee_report: 'Apogee report',
@@ -444,11 +447,107 @@ function renderServoMount(boot, allowReference) {
       $('hil-mount-' + channel).textContent = label;
     }
     // Only a recorded assignment can identify the position of a recorded pulse.
-    pulseLabels.set('pwm' + channel + '_us', reference ? output : label);
+    const reportedLabel = reference ? output : label;
+    pulseLabels.set('pwm' + channel + '_us', reportedLabel);
+    $('hil-fin-label-' + channel).textContent = reportedLabel;
   }
   return pulseLabels;
 }
-function renderHilStatus(s, enabled, fresh, own, pending) {
+const hilSources = ['Real IMU', 'Synthetic sensor'];
+const hilConditions = ['Clean baseline', 'Added noise', 'Isolated spikes', 'Temporary dropout', 'Noise, spikes & dropouts'];
+const hilProfiles = ['Hold constant', 'Step', 'Ramp up & down', 'Sine wave'];
+const hilFaultNames = ['', 'noise', 'spike', 'dropout'];
+function hilScenarioArgs() {
+  const srcVal = $('hil-source').value;
+  const source = srcVal === 'synthetic' ? 1 : 0;
+  const condVal = $('hil-condition').value;
+  const condition = {noise: 1, spikes: 2, dropout: 3, mixed: 4}[condVal] ?? 0;
+  const profVal = $('hil-profile').value;
+  const profile = {step: 1, ramp: 2, sine: 3}[profVal] ?? 0;
+  const num = (id, min, max, scale = 1, fallback = 0) => {
+    const f = $(id);
+    if (!f || !String(f.value).trim()) return Math.round(fallback * scale);
+    const v = Number(f.value);
+    if ((f.reportValidity && !f.reportValidity()) || !Number.isFinite(v) || v < min || v > max)
+      throw Error('Check ' + id.replaceAll('-', ' '));
+    return Math.round(v * scale);
+  };
+  const param1_mdeg = num('hil-angle', -90, 90, 1000, 0);
+  const param2_ms = (profile === 1 || profile === 3) ? num('hil-period', 1, 120, 1000, 8) : 0;
+  const param3_mdeg_s = profile === 2 ? num('hil-ramp-rate', 0.5, 180, 1000, 5) : 0;
+  const base_mdeg = profile === 1 ? num('hil-base-angle', -90, 90, 1000, 0) : 0;
+  return {source, condition, profile, param1_mdeg, param2_ms, param3_mdeg_s, base_mdeg};
+}
+function hilScenarioNonDefault(a) {
+  return a.source !== 0 || a.condition !== 0 || a.profile !== 0 || a.param1_mdeg !== 0;
+}
+function syncHilScenarioFields(replay) {
+  const sourceSynthetic = $('hil-source').value === 'synthetic';
+  const prof = $('hil-profile').value;
+  const angleLabels = {steady: 'Demanded angle', step: 'Step size', ramp: 'Peak angle', sine: 'Oscillation amplitude'};
+  $('hil-angle-label').textContent = angleLabels[prof] || 'Demanded angle';
+  $('hil-base-wrap').hidden = prof !== 'step';
+  $('hil-period-wrap').hidden = prof !== 'step' && prof !== 'sine';
+  $('hil-rate-wrap').hidden = prof !== 'ramp';
+  $('hil-source').disabled = replay;
+  $('hil-condition').disabled = replay || !sourceSynthetic;
+  $('hil-profile').disabled = replay;
+  $('hil-angle').disabled = replay;
+  $('hil-base-angle').disabled = replay;
+  $('hil-period').disabled = replay;
+  $('hil-ramp-rate').disabled = replay;
+}
+function drawHilTrace() {
+  const canvas = $('hil-trace');
+  const w = canvas?.clientWidth, h = canvas?.clientHeight;
+  if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.scale(dpr, dpr);
+  const left = 38, right = w - 10, top = 10, bottom = h - 18;
+  let bound = 15;
+  for (const pt of hilTrace) {
+    bound = Math.max(bound, Math.abs(pt.demandDeg ?? 0), Math.abs(pt.sensorDeg ?? 0), Math.abs(pt.finDeg ?? 0));
+  }
+  bound = Math.ceil(bound / 5) * 5;
+  const y = v => top + (bottom - top) * (1 - v / bound) / 2;
+  const x = i => hilTrace.length < 2 ? right : left + i * (right - left) / (hilTrace.length - 1);
+  ctx.font = '11px "Segoe UI", sans-serif';
+  ctx.fillStyle = '#c9dad7';
+  ctx.strokeStyle = '#3a575c';
+  ctx.lineWidth = 1;
+  ctx.textAlign = 'right';
+  for (const mark of [-bound, 0, bound]) {
+    ctx.fillText(mark + '°', left - 5, y(mark) + 4);
+    ctx.beginPath();
+    ctx.moveTo(left, y(mark));
+    ctx.lineTo(right, y(mark));
+    ctx.stroke();
+  }
+  const drawSeries = (key, color, dash, width) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    let active = false;
+    hilTrace.forEach((pt, idx) => {
+      const val = pt[key];
+      if (!Number.isFinite(val)) { active = false; return; }
+      if (active) ctx.lineTo(x(idx), y(val));
+      else ctx.moveTo(x(idx), y(val));
+      active = true;
+    });
+    ctx.stroke();
+  };
+  drawSeries('demandDeg', '#9cd3f5', [6, 4], 2);
+  drawSeries('sensorDeg', '#ffc369', [], 2.5);
+  drawSeries('finDeg', '#8ce5ad', [], 2);
+  ctx.setLineDash([]);
+}
+function renderHilStatus(s, enabled, fresh, own, pending, syntheticSource = false) {
   const reasons = ['not started', 'operator Stop', 'keepalive timeout', 'sensor fault', 'phase changed', 'reset'];
   let state = 'State unavailable · incomplete or invalid HIL report';
   if (enabled === true) state = s.ready ? 'Ready' : 'Aligning';
@@ -471,7 +570,7 @@ function renderHilStatus(s, enabled, fresh, own, pending) {
   } else {
     status = 'Device report · ' + state;
     if (enabled) {
-      banner = 'HIL BENCH MODE · simulated ascending coast · real attitude / rate';
+      banner = syntheticSource ? 'HIL BENCH MODE · synthetic sensor · real fin actuation' : 'HIL BENCH MODE · simulated ascending coast · real attitude / rate';
       if (s.session > 0) banner += ' · deployment commands inhibited';
       status += own ? ' · this station owns the session' : ' · no keepalive from this page';
       status += Number.isInteger(s.lease_ms) && s.lease_ms >= 0 ? ' · lease ' + s.lease_ms + ' ms' : ' · lease unavailable';
@@ -481,7 +580,8 @@ function renderHilStatus(s, enabled, fresh, own, pending) {
   $('hil-banner').textContent = banner;
   $('hil-status').textContent = status;
 }
-function renderHil(latest, time, now, live, phase, pwmLabels) {
+function renderHil(snap, time, now, live, phase, pwmLabels) {
+  const latest = snap?.latest;
   const r = latest?.hil_status, s = r?.v;
   const fresh = r && time >= r.ms && time - r.ms < 1500;
   // Require both reported state bits before using a sample as active or inactive.
@@ -494,7 +594,9 @@ function renderHil(latest, time, now, live, phase, pwmLabels) {
   }
   const own = !!hilOwned && fresh && enabled && s.session === hilOwned;
   const busy = !!hilOwned || !!s?.enabled;
-  renderHilStatus(s, enabled, fresh, own, !!hilOwned && !hilSeen);
+  const scenRec = latest?.hil_scenario;
+  const synthActive = scenRec && time >= scenRec.ms && time - scenRec.ms < 1000 && scenRec.v.session === s?.session ? scenRec.v.source === 1 : $('hil-source').value === 'synthetic';
+  renderHilStatus(s, enabled, fresh, own, !!hilOwned && !hilSeen, synthActive);
   const showReadback = live || mode === 'replay';
   const milli = value => scaledScalar(value, 1000) ?? '—';
   $('hil-readback').textContent = !r || !showReadback ? '' : (live ? 'Last device report · ' : 'Recorded · ') +
@@ -504,18 +606,76 @@ function renderHil(latest, time, now, live, phase, pwmLabels) {
   const models = ['OK', 'moment limited', 'model not ready', 'outside CFD domain', 'non-monotonic CFD branch', 'invalid model input'];
   const inhibitions = ['waiting for valid IMU', 'sample timing fault', 'invalid actuator configuration',
     'waiting for orientation reference', 'outside control speed/ascent envelope', 'CFD unavailable', 'invalid attitude'];
-  const pulses = showReadback && servo && time >= servo.ms && time - servo.ms < 1000 ?
+  const recent = row => row && time >= row.ms && time - row.ms < 1000;
+  const pulses = showReadback && recent(servo) ?
       Array.from(pwmLabels, ([field, label]) => pulseReading(label, servo.v[field])).join(' · ') : '';
-  const deg = value => {
+  const deg = (value, sign = 1, unit = '°') => {
     const radians = scaledScalar(value, 1e6);
-    return radians === null ? '—' : (radians * 180 / Math.PI).toFixed(2);
+    return radians === null ? '—' : (sign * radians * 180 / Math.PI).toFixed(2) + unit;
   };
+  const bench = showReadback && phase === 'calibration' && r?.phase === 'calibration' &&
+      fresh && enabled && Number.isInteger(s.session) && s.session > 0;
+  const benchSample = row => bench && recent(row) && row.phase === 'calibration' && atOrAfter(row, snap.hilStateSince);
+  const scenario = latest?.hil_scenario;
+  const hasScenario = benchSample(scenario) && scenario.v.session === s.session;
+  const ready = bench && s.ready === 1;
+  let demandDeg = ready ? 0 : null;
+  let sensorDeg = null;
+  if (ready && hasScenario) {
+    demandDeg = scenario.v.demand_mdeg / 1000;
+    $('hil-demand').textContent = demandDeg.toFixed(2) + '°';
+    if (scenario.v.sensor_valid === 1) {
+      sensorDeg = scenario.v.sensor_mdeg / 1000;
+      const faultTag = hilFaultNames[scenario.v.fault_active] ? ' · ' + hilFaultNames[scenario.v.fault_active] : '';
+      $('hil-measured').textContent = sensorDeg.toFixed(2) + '°' + faultTag;
+    } else {
+      $('hil-measured').textContent = 'Missing (dropout)';
+    }
+    const srcLabel = hilSources[scenario.v.source] || 'Real IMU';
+    const condLabel = scenario.v.source === 1 ? ' · ' + (hilConditions[scenario.v.condition] || 'Clean baseline') : '';
+    const profLabel = hilProfiles[scenario.v.profile] || 'Hold constant';
+    $('hil-scenario-state').textContent = srcLabel + condLabel + ' · ' + profLabel;
+  } else {
+    $('hil-demand').textContent = ready ? '0.00°' : '—';
+    // Manual HIL holds the captured orientation. Its reported twist error is
+    // reference minus observation. An inhibited controller can publish zero.
+    const measuredValid = ready && benchSample(roll) && roll.v.active === 1 && roll.v.inhibit === 0;
+    if (measuredValid) {
+      const radians = scaledScalar(roll.v.error_urad, 1e6);
+      sensorDeg = radians === null ? null : -radians * 180 / Math.PI;
+    }
+    $('hil-measured').textContent = measuredValid ? deg(roll.v.error_urad, -1) : '—';
+    $('hil-scenario-state').textContent = '';
+  }
+  const commands = benchSample(servo) ? servo.v : null;
+  for (const channel of pwmChannels)
+    $('hil-fin-' + channel).textContent = deg(commands?.['servo' + channel + '_urad']);
+  if (ready && (hasScenario || benchSample(roll) || commands)) {
+    const sampleMs = Math.max(scenario?.ms ?? 0, roll?.ms ?? 0, servo?.ms ?? 0);
+    if (s.session !== hilTraceSession) {
+      hilTrace.length = 0;
+      hilTraceSession = s.session;
+      hilTraceLastMs = -1;
+    }
+    if (sampleMs > hilTraceLastMs) {
+      hilTraceLastMs = sampleMs;
+      const finRad = scaledScalar(commands?.servo3_urad, 1e6);
+      const finDeg = finRad === null ? null : finRad * 180 / Math.PI;
+      hilTrace.push({ms: sampleMs, demandDeg, sensorDeg, finDeg});
+      if (hilTrace.length > 60) hilTrace.shift();
+    }
+    drawHilTrace();
+  } else if (!enabled) {
+    hilTrace.length = 0;
+    hilTraceSession = 0;
+    hilTraceLastMs = -1;
+    drawHilTrace();
+  }
   const rollState = ['Neutral', 'Controlling'][roll?.v.active] || 'Control state unavailable';
-  $('hil-control').textContent = showReadback && fresh && enabled &&
-      roll && time >= roll.ms && time - roll.ms < 1000 ?
+  $('hil-control').textContent = showReadback && fresh && enabled && recent(roll) ?
       (live ? '' : 'Recorded · ') + rollState + ' · error ' + deg(roll.v.error_urad) +
-      '° · roll rate ' + deg(roll.v.rate_urad_s) + '°/s · raw fin demand ' + deg(roll.v.fin_urad) +
-      '° · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated === 1 ? ' · travel / moment limited' : '') +
+      ' · roll rate ' + deg(roll.v.rate_urad_s, 1, '°/s') + ' · raw fin demand ' + deg(roll.v.fin_urad) +
+      ' · ' + (models[roll.v.model_result] || 'unknown model status') + (roll.v.saturated === 1 ? ' · travel / moment limited' : '') +
       (roll.v.inhibit ? ' · ' + inhibitions.filter((_,bit) => roll.v.inhibit & (1 << bit)).join(', ') : '') +
       (pulses ? ' · ' + pulses : '') : pulses;
   if (own && writer && !writing && !disconnecting && now - hilLastPing >= 500) {
@@ -525,6 +685,7 @@ function renderHil(latest, time, now, live, phase, pwmLabels) {
   }
   const replay = mode === 'replay' || mode === 'loading';
   $('hil-speed').disabled = $('hil-altitude').disabled = replay;
+  syncHilScenarioFields(replay);
   $('hil-limit').disabled = busy || replay;
   for (const channel of pwmChannels) $('hil-dir' + channel).disabled = !live || busy;
   return {busy, own, fresh, enabled, inactive: fresh && enabled === false};
@@ -580,7 +741,7 @@ function render(force = false) {
       observing && !snap.latest.estimate && (sample || snap.latest.estimator_status || phase !== 'landed'));
   renderPyro(snap?.latest, t);
   const pwmLabels = renderServoMount(snap?.latest.boot, live || (!snap && mode === 'idle'));
-  const hil = renderHil(snap?.latest, t, now, live, phase, pwmLabels);
+  const hil = renderHil(snap, t, now, live, phase, pwmLabels);
   $('clock').textContent = snap ? 'Uptime ' + uptime(snap.last.ms) : 'Uptime unavailable';
   if (snap?.last.phase === 'ascent')
     $('clock').textContent += phase !== 'ascent' ? ' · post-flight estimate' : ' · boost/coast unresolved';
@@ -615,7 +776,7 @@ function render(force = false) {
         !(cmd === 'RECOVER' ? phase === 'landed' :
             cmd === 'SERVO' ? ['calibration', 'landed'].includes(phase) :
                               phase === 'calibration' || (cmd === 'TIME' && phase === 'on-pad'));
-    if (hil.busy && !['HIL_SET', 'HIL_REF', 'TIME', 'PING', 'BEEP', 'CAM'].includes(cmd)) btn.disabled = true;
+    if (hil.busy && !['HIL_SET', 'HIL_REF', 'HIL_SCENARIO', 'TIME', 'PING', 'BEEP', 'CAM'].includes(cmd)) btn.disabled = true;
     if (cmd === 'HIL_START') {
       const pyro = snap?.latest.pyro_status;
       const disarmedAndIdle = pyro && t >= pyro.ms && t - pyro.ms < 2000 &&
@@ -648,7 +809,7 @@ function render(force = false) {
       $('hil-availability').hidden = !reason;
     }
     if (cmd === 'SENSOR_CHECK') $('check-sensor').disabled = btn.disabled;
-    if (cmd === 'HIL_SET' || cmd === 'HIL_REF') btn.disabled ||= !hil.own;
+    if (cmd === 'HIL_SET' || cmd === 'HIL_REF' || cmd === 'HIL_SCENARIO') btn.disabled ||= !hil.own;
     if (cmd.startsWith('PYRO_')) {
       const s = snap?.latest.pyro_status, ch = snap?.latest['pyro' + btn.dataset.channel];
       const ready = s && t - s.ms < 2000;
@@ -743,8 +904,18 @@ function handleLine(line) {
           'Radio round trip confirmed' : ack.command + ' · ' + parts[2], hilFailure);
       if (ack.command === 'RECOVER' && parts[2] === 'OK')
         recovered = true;
-      if (ack.command === 'HIL_START' && parts[2] !== 'QUEUED') hilOwned = 0;
+      const startQueued = ack.command === 'HIL_START' && parts[2] === 'QUEUED';
+      if (ack.command === 'HIL_START' && !startQueued) hilOwned = 0;
       stopAck();
+      if (startQueued) {
+        try {
+          const sc = hilScenarioArgs();
+          if (hilScenarioNonDefault(sc)) {
+            const scBtn = document.querySelector('[data-cmd="HIL_SCENARIO"]');
+            if (scBtn) { scBtn.disabled = false; void send(scBtn); }
+          }
+        } catch {}
+      }
       render();
     }
   }
@@ -1036,6 +1207,7 @@ async function send(btn) {
       parts.push(sensor);
     }
     if (command === 'HIL_START') {
+      hilScenarioArgs();
       parts.push(number('hil-speed',0,320,1000), number('hil-altitude',0,2200,1000), number('hil-limit',0.1,30,1000));
       for (const n of [3,4,5,6]) {
         const direction = number('hil-dir'+n,-1,1);
@@ -1044,6 +1216,10 @@ async function send(btn) {
       }
     }
     if (command === 'HIL_SET') parts.push(hilOwned, number('hil-speed',0,320,1000), number('hil-altitude',0,2200,1000));
+    if (command === 'HIL_SCENARIO') {
+      const sc = hilScenarioArgs();
+      parts.push(hilOwned, sc.source, sc.condition, sc.profile, sc.param1_mdeg, sc.param2_ms, sc.param3_mdeg_s, sc.base_mdeg);
+    }
     if (command === 'HIL_REF') parts.push(hilOwned);
     if (command === 'SERVO') parts.push(number('servo-channel',3,6), number('servo-angle',-30,30,1000), number('servo-duration',1,2000));
     if (command === 'INITIAL') for (const prefix of ['p','v']) for (const axis of ['n','e','d'])
@@ -1117,6 +1293,11 @@ $('replay-boot').onchange = () => {
   render(true);
 };
 $('series').onchange = () => render(true);
+$('hil-source').onchange = () => render(true);
+$('hil-profile').onchange = () => {
+  if ($('hil-profile').value !== 'steady' && $('hil-angle').value === '0') $('hil-angle').value = '15';
+  render(true);
+};
 window.addEventListener('resize', () => render(true));
 window.addEventListener('pagehide', () => { void leaveStation(); });
 window.addEventListener('pageshow', event => {

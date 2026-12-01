@@ -66,6 +66,7 @@ static const Schema schema[KIND_COUNT] = {
     [PYRO_CHANNEL_4] = {"pyro4", {"mode", "altitude_mm", "stage", "attempts", "continuity"}},
     [PYRO_CHANNEL_5] = {"pyro5", {"mode", "altitude_mm", "stage", "attempts", "continuity"}},
     [HIL_STATUS] = {"hil_status", {"enabled", "session", "speed_mm_s", "altitude_msl_mm", "limit_mdeg", "dir3", "dir4", "dir5", "dir6", "lease_ms", "ready", "stop_reason"}},
+    [HIL_TELEMETRY] = {"hil_scenario", {"session", "source", "condition", "profile", "demand_mdeg", "sensor_mdeg", "sensor_valid", "fault_active", "param1_mdeg", "param2_ms", "param3_mdeg_s", "base_mdeg"}},
     [SD_STATUS] = {"sd", {"online", "file_no", "file_bytes", "file_rows", "last_seq",
                          "pending_rows", "batch_bytes", "sync_ms", "peak_sync_ms", "finalized"}},
     [APOGEE_REPORT] = {"apogee_report", {"peak_relative_mm", "velocity_valid", "fix_age_ms",

@@ -14,9 +14,9 @@ const byId=id=>{
   if(!ids.has(id)) ids.set(id,element());
   return ids.get(id);
 };
-const controls=["TIME","ZERO","SETUP","SENSOR_CHECK","PAD","REF","BEEP","CAM","PING","RECOVER","SERVO","INITIAL","PYRO_CFG","PYRO_ARM","PYRO_DISARM","PYRO_FIRE","HIL_START","HIL_SET","HIL_REF","HIL_STOP"].map(cmd=>({...element(),dataset:{cmd,channel:'1'}}));
+const controls=["TIME","ZERO","SETUP","SENSOR_CHECK","PAD","REF","BEEP","CAM","PING","RECOVER","SERVO","INITIAL","PYRO_CFG","PYRO_ARM","PYRO_DISARM","PYRO_FIRE","HIL_START","HIL_SET","HIL_REF","HIL_SCENARIO","HIL_STOP"].map(cmd=>({...element(),dataset:{cmd,channel:'1'}}));
 globalThis.document={getElementById:byId,querySelectorAll:()=>controls,
-  createElement:element,createDocumentFragment:element};
+  createElement:element,createDocumentFragment:element,querySelector:sel=>{const m=sel.match(/\[data-cmd="([^"]+)"\]/);return m?controls.find(b=>b.dataset.cmd===m[1])??null:null;}};
 globalThis.window={addEventListener(){}};
 let refresh;
 let browserMs = 100;
@@ -282,6 +282,56 @@ assert.equal(transmitted,beforeStale); // Returning data do not resume a lost ke
 await command('HIL_STOP').onclick(); packet=unframe(transmitted.trimEnd()).split(',');
 await receive('A1,'+packet[1]+',OK'); await receive(hilRecord(13,2725,0,nextHil));
 console.log('HIL ownership, units, explicit signs, command exclusion, Stop and lost-link behavior passed.');
+// Extended hardware HITL scenarios: synthetic faults, angle profiles, and distinct readouts.
+byId('hil-source').value='synthetic';
+byId('hil-condition').value='dropout';
+byId('hil-profile').value='step';
+byId('hil-angle').value='20';
+byId('hil-base-angle').value='-5';
+byId('hil-period').value='4';
+browserMs+=30;
+await receive('D1,13,2726,,calibration,pyro_status,armed=0 populated_mask=1 active_mask=0 supply_present=0 hardware_fault=0 sample_age_ms=10');
+await receive(hilRecord(13,2727,0,nextHil));
+await command('HIL_START').onclick();
+packet=unframe(transmitted.trimEnd()).split(',');
+const scHil=packet[1];
+assert.deepEqual(packet.slice(2),['HIL_START','150125','800500','10000','1','-1','1','-1']);
+await receive('A1,'+scHil+',QUEUED');
+await new Promise(resolve=>setImmediate(resolve));
+packet=unframe(transmitted.trimEnd()).split(',');
+assert.deepEqual(packet.slice(2),['HIL_SCENARIO',scHil,'1','3','1','20000','4000','0','-5000']);
+await receive('A1,'+packet[1]+',OK');
+await receive(`D1,14,2730,,calibration,hil_status,enabled=1 session=${scHil} speed_mm_s=150125 altitude_msl_mm=800500 limit_mdeg=10000 dir3=1 dir4=-1 dir5=1 dir6=-1 lease_ms=1900 ready=1 stop_reason=0`);
+await receive(`D1,15,2731,,calibration,hil_scenario,session=${scHil} source=1 condition=3 profile=1 demand_mdeg=15000 sensor_mdeg=10000 sensor_valid=1 fault_active=0 param1_mdeg=20000 param2_ms=4000 param3_mdeg_s=0 base_mdeg=-5000`);
+await receive('D1,16,2732,,calibration,roll_control,roll_phase=2 active=1 inhibit=0 saturated=0 error_urad=87266 rate_urad_s=0 accel_mrad_s2=1000 moment_uNm=100000 fin_urad=17453 integral_urad_s=0 model_result=0 pwm_timeouts=0');
+await receive('D1,17,2733,,calibration,servo_output,pwm3_us=1550 pwm4_us=1490 pwm5_us=1550 pwm6_us=1490 servo3_urad=52360 servo4_urad=-52360 servo5_urad=52360 servo6_urad=-52360 target3_urad=52360 target4_urad=-52360 target5_urad=52360 target6_urad=-52360');
+assert.equal(byId('hil-demand').textContent,'15.00°');
+assert.equal(byId('hil-measured').textContent,'10.00°');
+assert.equal(byId('hil-fin-3').textContent,'3.00°');
+
+// Dropout: demanded angle stays visible, sensor reading shows Missing, fins go neutral (0.00 deg).
+await receive(`D1,18,2800,,calibration,hil_scenario,session=${scHil} source=1 condition=3 profile=1 demand_mdeg=15000 sensor_mdeg=0 sensor_valid=0 fault_active=3 param1_mdeg=20000 param2_ms=4000 param3_mdeg_s=0 base_mdeg=-5000`);
+await receive('D1,19,2801,,calibration,roll_control,roll_phase=2 active=0 inhibit=1 saturated=0 error_urad=0 rate_urad_s=0 accel_mrad_s2=0 moment_uNm=0 fin_urad=0 integral_urad_s=0 model_result=2 pwm_timeouts=0');
+await receive('D1,20,2802,,calibration,servo_output,pwm3_us=1520 pwm4_us=1520 pwm5_us=1520 pwm6_us=1520 servo3_urad=0 servo4_urad=0 servo5_urad=0 servo6_urad=0 target3_urad=0 target4_urad=0 target5_urad=0 target6_urad=0');
+assert.equal(byId('hil-demand').textContent,'15.00°');
+assert.equal(byId('hil-measured').textContent,'Missing (dropout)');
+assert.equal(byId('hil-fin-3').textContent,'0.00°');
+
+// Resume valid readings and apply a Ramp profile without changing controller settings.
+byId('hil-condition').value='clean';
+byId('hil-profile').value='ramp';
+byId('hil-angle').value='15';
+byId('hil-ramp-rate').value='10';
+await command('HIL_SCENARIO').onclick();
+packet=unframe(transmitted.trimEnd()).split(',');
+assert.deepEqual(packet.slice(2),['HIL_SCENARIO',scHil,'1','0','2','15000','0','10000','0']);
+await receive('A1,'+packet[1]+',OK');
+await command('HIL_STOP').onclick(); packet=unframe(transmitted.trimEnd()).split(',');
+await receive('A1,'+packet[1]+',OK'); await receive(hilRecord(21,2900,0,scHil));
+byId('hil-source').value='imu'; byId('hil-profile').value='steady'; byId('hil-angle').value='0';
+byId('hil-speed').value='200'; byId('hil-altitude').value='700';
+console.log('Extended HIL scenarios, dropout readout, and HIL_SCENARIO command passed.');
+
 byId('tab-questions').onclick(); assert.equal(byId('page-flight').hidden,true);
 byId('tab-flight').onclick(); assert.equal(byId('page-questions').hidden,true);
 const time=controls.find(b=>b.dataset.cmd==="TIME");
@@ -646,19 +696,44 @@ await byId('connect').onclick();
 assert.match(byId('hil-status').textContent, /Waiting for a HIL report/);
 const observedHil = hilRecord(1,100,1,42);
 await receive(observedHil);
+const demand = byId('hil-demand'), measured = byId('hil-measured');
+const finReadings = () => pwmChannels.map(ch => byId('hil-fin-' + ch).textContent);
+const missingFins = ['—', '—', '—', '—'];
+assert.equal(demand.textContent, '0.00°');
+assert.equal(measured.textContent, '—');
+assert.deepEqual(finReadings(), missingFins);
+await receive('D1,2,110,,calibration,roll_control,active=1 inhibit=0 error_urad=-174533 fin_urad=87266');
+await receive('D1,3,115,,calibration,servo_output,servo3_urad=17453 servo4_urad=-34907 servo5_urad=0 target6_urad=87266');
+assert.equal(measured.textContent, '10.00°');
+assert.deepEqual(finReadings(), ['1.00°', '-2.00°', '0.00°', '—']);
+await receive('D1,4,120,,calibration,roll_control,active=0 inhibit=1 error_urad=0');
+assert.equal(measured.textContent, '—');
+assert.equal(demand.textContent, '0.00°');
+await receive('D1,5,125,,calibration,roll_control,active=1 inhibit=0');
+assert.equal(measured.textContent, '—');
+await receive('D1,6,130,,calibration,roll_control,active=1 inhibit=0 error_urad=174533');
+assert.equal(measured.textContent, '-10.00°');
+await receive('D1,7,1200,,calibration,health,log_drops=0');
+assert.equal(demand.textContent, '0.00°');
+assert.equal(measured.textContent, '—');
+assert.deepEqual(finReadings(), missingFins);
 await byId('connect').onclick();
 assert.match(byId('hil-banner').textContent, /Last USB report/);
 assert.match(byId('hil-status').textContent, /Disconnected.*current HIL state unknown.*Last USB report · Ready/);
 assert.equal(byId('hil-readback').textContent, '');
 assert.equal(byId('hil-control').textContent, '');
+assert.equal(demand.textContent, '—');
+assert.deepEqual(finReadings(), missingFins);
 assert.equal(command('HIL_START').disabled, true);
 
 await openCsv('hil-observation.csv', csvHeader + observedHil.slice(3) + '\n2,2500,,calibration,health,log_drops=0\n');
 assert.match(byId('hil-status').textContent, /stale at this replay position.*last recorded state · Ready/);
+assert.equal(demand.textContent, '—');
 byId('scrub').value = '0';
 byId('scrub').oninput();
 assert.equal(byId('hil-banner').textContent, 'Recorded HIL session');
 assert.equal(byId('hil-status').textContent, 'Read-only replay · recorded state · Ready');
+assert.equal(demand.textContent, '0.00°');
 assert.ok(directionInputs.every(input => input.disabled), 'Direction choices are unavailable during replay.');
 assert.ok(['hil-speed', 'hil-altitude', 'hil-limit'].every(id => byId(id).disabled));
 assert.match(byId('hil-readback').textContent, /^Recorded · /);
@@ -670,10 +745,34 @@ for (const fields of ['ready=1', 'enabled=2 ready=1', 'enabled=0', 'enabled=1 re
   assert.equal(byId('hil-banner').hidden, true);
   assert.doesNotMatch(byId('hil-readback').textContent, /NaN|undefined/);
 }
-await openCsv('partial-control.csv', csvHeader + '1,5,,calibration,hil_status,enabled=1 ready=0\n' +
-    '2,6,,calibration,roll_control,inhibit=0\n');
+await openCsv('partial-control.csv', csvHeader + '1,5,,calibration,hil_status,enabled=1 ready=0 session=42\n' +
+    '2,6,,calibration,roll_control,inhibit=0\n' +
+    '3,7,,calibration,servo_output,servo6_urad=52360\n');
 assert.match(byId('hil-control').textContent, /Control state unavailable/);
 assert.doesNotMatch(byId('hil-control').textContent, /NaN|undefined/);
+assert.equal(demand.textContent, '—');
+assert.equal(measured.textContent, '—');
+assert.deepEqual(finReadings(), ['—', '—', '—', '3.00°']);
+const freshBenchTelemetry = observedHil.slice(3) + '\n' +
+    '2,110,,calibration,roll_control,active=1 inhibit=0 error_urad=-174533\n' +
+    '3,115,,calibration,servo_output,servo6_urad=52360\n';
+for (const lastReport of ['4,120,,calibration,hil_status,enabled=0 ready=0',
+                          '4,120,,calibration,hil_status,enabled=1 ready=1',
+                          '4,120,,calibration,hil_status,enabled=1 ready=1 session=0',
+                          '4,120,,on-pad,health,log_drops=0']) {
+  await openCsv('outside-hil.csv', csvHeader + freshBenchTelemetry + lastReport + '\n');
+  assert.equal(demand.textContent, '—');
+  assert.equal(measured.textContent, '—');
+  assert.deepEqual(finReadings(), missingFins);
+}
+await openCsv('new-hil-session.csv', csvHeader + freshBenchTelemetry + hilRecord(4,120,1,43).slice(3) + '\n');
+assert.equal(demand.textContent, '0.00°');
+assert.equal(measured.textContent, '—');
+assert.deepEqual(finReadings(), missingFins);
+await openCsv('hil-status-refresh.csv', csvHeader + freshBenchTelemetry + hilRecord(4,120,1,42).slice(3) + '\n');
+assert.equal(measured.textContent, '10.00°');
+assert.deepEqual(finReadings(), ['—', '—', '—', '3.00°']);
+assert.equal(writeCalls, writesBeforeObservation);
 console.log('HIL display distinguishes pending, confirmed, stale, disconnected and recorded reports.');
 
 await byId('connect').onclick();

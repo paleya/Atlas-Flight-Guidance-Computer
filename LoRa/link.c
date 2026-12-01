@@ -93,7 +93,7 @@ static const char *apply(const Command *c, Port p) {
         return mark_recovered() ? "OK" : "STATE";
     }
     if (c->action==CMD_PYRO_DISARM) return pyro_command(PYRO_CMD_DISARM,0,0,0);
-    if (c->action>=CMD_HIL_START && c->action<=CMD_HIL_STOP)
+    if (c->action>=CMD_HIL_START && c->action<=CMD_HIL_TELEMETRY)
         return hil_request((HilOperation)(c->action-CMD_HIL_START),c->id,(uint32_t)c->value,c->args,index_for(p));
     if (hil_enabled() && c->action!=CMD_TIME && c->action!=CMD_PING &&
         c->action!=CMD_BEEP && c->action!=CMD_CAMERA) return "HIL_ACTIVE";
@@ -202,7 +202,7 @@ static void discard_partial(Port p, unsigned i) {
     if (p == PORT_RADIO) modem.used = 0;
 }
 static unsigned interval(Phase phase, Kind k) {
-    if (k==HIL_STATUS && phase==CALIBRATION) return 200;
+    if ((k==HIL_STATUS || k==HIL_TELEMETRY) && phase==CALIBRATION) return k==HIL_STATUS || hil_enabled() ? 200 : 0;
     if (phase == RECOVERED) {
         return 0;
     }
@@ -236,13 +236,13 @@ static void send_sample(Port p, uint32_t now) {
         return;
     }
     Phase phase = current_phase();
-    const Kind priority[]={HIL_STATUS,ROLL_CONTROL,SERVO_OUTPUT};
-    unsigned urgent=hil_enabled() ? 3u : 1u;
+    const Kind priority[]={HIL_STATUS,HIL_TELEMETRY,ROLL_CONTROL,SERVO_OUTPUT};
+    unsigned urgent=hil_enabled() ? 4u : 1u;
     for (unsigned n = 0; n < KIND_COUNT+urgent; n++) {
         Kind k=n<urgent ? priority[n] : (Kind)((cursor[ch]+n-urgent)%KIND_COUNT);
         unsigned period = interval(phase, k);
-        if (urgent==3 && k!=HIL_STATUS && k!=ROLL_CONTROL && k!=SERVO_OUTPUT && period>1) period=1000;
-        if (urgent==3 && (k==ROLL_CONTROL || k==SERVO_OUTPUT)) period=200;
+        if (urgent==4 && k!=HIL_STATUS && k!=HIL_TELEMETRY && k!=ROLL_CONTROL && k!=SERVO_OUTPUT && period>1) period=1000;
+        if (urgent==4 && (k==HIL_TELEMETRY || k==ROLL_CONTROL || k==SERVO_OUTPUT)) period=200;
         if (!period || now - last_at[ch][k] < period) {
             continue;
         }

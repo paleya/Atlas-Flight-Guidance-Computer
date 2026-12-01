@@ -56,6 +56,7 @@ typedef enum {
     PYRO_CHANNEL_4,
     PYRO_CHANNEL_5,
     HIL_STATUS,
+    HIL_TELEMETRY,
     KIND_COUNT
 } Kind;
 

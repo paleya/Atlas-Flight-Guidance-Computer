@@ -229,6 +229,7 @@ export class Session {
     this.lastFix = null;
     this.lastGnssLoss = null;
     this.lastMotionLoss = null;
+    this.hilStateSince = null;
     this.lastPressureLoss = null;
     this.lastGnssPacket = null;
     this.lastMotionPacket = null;
@@ -322,6 +323,12 @@ export class Session {
       this.latest.angular={...r,kind:'angular',coarseTiming:!captured,v:values};
     }
     let observation = r;
+    // Roll and servo records carry no HIL session ID. Keep the first status
+    // in this state so a replay or live view can exclude earlier samples.
+    if (slot === 'hil_status' && (!previousSlot || r.v.session !== previousSlot.v.session ||
+        r.v.enabled !== previousSlot.v.enabled || r.v.ready !== previousSlot.v.ready)) {
+      this.hilStateSince = r;
+    }
     if (slot === 'flight_status' && recorderFixIssue(r, null, r.ms)) this.lastGnssLoss = r;
     if (slot === 'flight_status' && r.v.pressure_trusted === 0) this.lastPressureLoss = r;
     if (slot === 'estimator_status' && r.v.valid === 0) this.lastMotionLoss = r;
@@ -424,7 +431,7 @@ export class Session {
   snapshot() {
     return {last: this.last, latest: {...this.latest}, lastFix: this.lastFix, gnssSegment: this.gnssSegment,
       lastGnssLoss: this.lastGnssLoss, lastMotionLoss: this.lastMotionLoss,
-      lastPressureLoss: this.lastPressureLoss,
+      lastPressureLoss: this.lastPressureLoss, hilStateSince: this.hilStateSince,
       chartSegments: {...this.chartSegments}};
   }
 }

@@ -9,6 +9,7 @@ from types import MappingProxyType
 import zipfile
 
 import firmware
+import project_build
 
 
 def write_zip(destination, contents):
@@ -36,6 +37,8 @@ class Package:
 
 
 def default_folder(root, role, kind):
+    if kind == "project":
+        return root
     if kind == "build":
         return root / "build/windows" / ("recorder" if role == "flight" else "ground")
     return root / "build/deploy" / role
@@ -78,7 +81,9 @@ def load_package(root, role, kind, source):
                        if not (source / f"{firmware.STEMS[role]}.{ext}").is_file()]
             if missing:
                 raise ValueError(f"Missing {', '.join(missing)}. Choose the compiled files folder for this board.")
-            manifest = firmware.package(role, source, staging / "package")
+            manifest = firmware.package(role, source, staging / "package", source_root=root)
+        elif kind == "project":
+            manifest = project_build.build_project(source, role)
         elif kind not in ("folder", "build"):
             raise ValueError("Unknown package input.")
         if not manifest.is_file():

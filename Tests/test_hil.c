@@ -15,7 +15,7 @@ static bool bench_mode,pyro_armed,pyro_blocked;
 static Phase phase=CALIBRATION;
 static EstimatorControlSample live;
 static uint16_t pwm[4];
-static Record status,roll;
+static Record status,roll,scen;
 uint32_t HAL_GetTick(void) { return tick; }
 Phase current_phase(void) { return phase; }
 void taskENTER_CRITICAL(void) { locks++; }
@@ -28,7 +28,7 @@ void servo_pwm_neutral(void) { for (unsigned i=0;i<4;i++) pwm[i]=1520; }
 void servo_pwm_enable(bool on) { (void)on; }
 void servo_pwm_write(const uint16_t p[4],uint32_t stamp) { (void)stamp; memcpy(pwm,p,sizeof pwm); }
 uint32_t servo_pwm_timeouts(void) { return 0; }
-void publish(Record *r) { if (r->kind==HIL_STATUS) status=*r; if (r->kind==ROLL_CONTROL) roll=*r; }
+void publish(Record *r) { if (r->kind==HIL_STATUS) status=*r; if (r->kind==ROLL_CONTROL) roll=*r; if (r->kind==HIL_TELEMETRY) scen=*r; }
 static void advance(unsigned n) {
     while (n--) { tick++; us+=1042; live.time_us=us; flight_roll_step(us); flight_roll_report(); }
 }
@@ -113,13 +113,106 @@ int main(void) {
     CHECK(!strcmp(hil_request(HIL_START,131,200000,args,0),"STATE"));
     phase=COAST; advance(2); neutral(); /* Normal flight still requires measured servo signs. */
     phase=CALIBRATION;
-    for (unsigned i=0;i<28;i++) {
+    /* Extended hardware HITL scenarios: synthetic sensor faults & angle profiles. */
+    CHECK(!strcmp(hil_request(HIL_START,4000,200000,args,0),"QUEUED"));
+    int32_t sc_clean[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_CLEAN,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4001,4000,sc_clean,0),"OK"));
+    advance(1);
+    CHECK(hil_enabled() && status.value[10]==1);
+    advance(1920); /* ~2.0s into clean synthetic sine wave */
+    int32_t clean_sensor_2s=scen.value[5];
+    int32_t clean_fin_2s=roll.value[8];
+    CHECK(scen.value[1]==HIL_SOURCE_SYNTHETIC && scen.value[4]==0 && scen.value[6]==1 && abs(clean_sensor_2s)>5000);
+    CHECK(pwm[0]!=1520);
+
+    /* Repeatability check: restarting clean synthetic produces identical output at 2.0s. */
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4002,4000,sc_clean,0),"OK"));
+    advance(1);
+    advance(1920);
+    CHECK(scen.value[5]==clean_sensor_2s && roll.value[8]==clean_fin_2s);
+
+    /* Added noise differs from clean baseline. */
+    int32_t sc_noise[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_NOISE,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4003,4000,sc_noise,0),"OK"));
+    advance(100);
+    CHECK(scen.value[7]==1);
+
+    /* Isolated spikes: spike at ~2.05s, then back to clean after spike. */
+    int32_t sc_spikes[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_SPIKES,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4004,4000,sc_spikes,0),"OK"));
+    advance(1968); /* ~2.05s: inside [2000, 2120) ms spike window */
+    CHECK(scen.value[7]==2 && scen.value[5]>clean_sensor_2s+15000);
+    CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4020,4000,NULL,0),"OK"));
+    advance(200); /* ~2.26s: after spike window */
+    CHECK(scen.value[7]==0);
+
+    /* Temporary dropout: neutral fins while missing, then resume when valid readings return. */
+    int32_t sc_drop[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_DROPOUT,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4005,4000,sc_drop,0),"OK"));
+    advance(1500); CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4021,4000,NULL,0),"OK"));
+    advance(1000); /* ~2.6s: valid before dropout */
+    CHECK(hil_enabled() && scen.value[6]==1 && roll.value[1]==1 && pwm[0]!=1520);
+    CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4022,4000,NULL,0),"OK"));
+    advance(960); /* ~3.6s: inside [3000, 4200) ms dropout window */
+    CHECK(hil_enabled() && scen.value[6]==0 && scen.value[7]==3);
+    CHECK(roll.value[1]==0 && (roll.value[2]&ROLL_INHIBIT_ESTIMATE));
+    neutral();
+    CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4023,4000,NULL,0),"OK"));
+    advance(1000); /* ~4.6s: valid readings resumed */
+    CHECK(hil_enabled() && scen.value[6]==1 && roll.value[1]==1 && pwm[0]!=1520);
+
+    /* Combined noise, spikes, and dropouts. */
+    int32_t sc_mixed[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_MIXED,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4006,4000,sc_mixed,0),"OK"));
+    advance(1500); CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4024,4000,NULL,0),"OK"));
+    advance(1860); /* ~3.5s: dropout in mixed mode */
+    CHECK(hil_enabled() && scen.value[6]==0);
+    neutral();
+    CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4025,4000,NULL,0),"OK"));
+    advance(1000); /* ~4.5s: resumed with noise */
+    CHECK(hil_enabled() && scen.value[6]==1 && roll.value[1]==1);
+
+    /* Angle profiles: Hold, Step, Ramp, Sine with fixed controller settings. */
+    int32_t sc_hold[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_CLEAN,HIL_PROFILE_HOLD,15000,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4007,4000,sc_hold,0),"OK"));
+    advance(10); CHECK(scen.value[4]==15000);
+
+    int32_t sc_step[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_CLEAN,HIL_PROFILE_STEP,20000,4000,-5000};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4008,4000,sc_step,0),"OK"));
+    advance(500); CHECK(scen.value[4]==-5000);
+    advance(1000); CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4026,4000,NULL,0),"OK"));
+    advance(1000); CHECK(scen.value[4]==15000);
+
+    int32_t sc_ramp[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_CLEAN,HIL_PROFILE_RAMP,15000,0,10000};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4009,4000,sc_ramp,0),"OK"));
+    advance(720); /* ~0.75s at 10 deg/s -> ~7.5 deg */
+    CHECK(scen.value[4]>6500 && scen.value[4]<8500);
+    advance(720); /* ~1.5s -> peak 15 deg */
+    CHECK(scen.value[4]>14000 && scen.value[4]<=15000);
+
+    int32_t sc_sine[6]={HIL_SOURCE_SYNTHETIC,HIL_COND_CLEAN,HIL_PROFILE_SINE,20000,4000,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4010,4000,sc_sine,0),"OK"));
+    advance(960); /* ~1.0s = T/4 -> +20 deg */
+    CHECK(scen.value[4]>19000 && scen.value[4]<=20000);
+    advance(1000); CHECK(!strcmp(hil_request(HIL_KEEPALIVE,4027,4000,NULL,0),"OK"));
+    advance(920); /* ~3.0s = 3T/4 -> -20 deg */
+    CHECK(scen.value[4]<-19000 && scen.value[4]>=-20000);
+
+    /* Switching back to Real IMU still enforces real IMU alignment and fault-on-missing. */
+    int32_t sc_imu[6]={HIL_SOURCE_IMU,HIL_COND_CLEAN,HIL_PROFILE_HOLD,0,0,0};
+    CHECK(!strcmp(hil_request(HIL_SCENARIO,4011,4000,sc_imu,0),"OK"));
+    live.valid=false; advance(2); CHECK(!status.value[10]); neutral();
+    pose(0); advance(3); CHECK(status.value[10] && roll.value[1]==1);
+    live.valid=false; advance(1); neutral(); advance(1); CHECK(!hil_enabled() && status.value[11]==HIL_STOP_SENSOR);
+
+    CHECK(!locks);
+    for (unsigned i=0;i<27;i++) {
         CHECK(!strcmp(hil_request(HIL_START,1000+i,200000,args,0),"QUEUED"));
         CHECK(!strcmp(hil_request(HIL_STOP,2000+i,0,NULL,0),"OK")); advance(1);
     }
     CHECK(!strcmp(hil_request(HIL_START,3000,200000,args,0),"HIL_SESSION_LIMIT"));
     CHECK(!strcmp(hil_request(HIL_START,100,200000,args,0),"RANGE"));
     CHECK(!hil_enabled() && !pyro_blocked); neutral();
-    CHECK(!locks);
+
     puts("HIL live feedback, symmetry, scenario scaling, reference, lease/wrap, phase/fault and isolation checks passed");
 }
