@@ -1,6 +1,7 @@
 """Build and package Atlas firmware directly from a complete project checkout."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -11,10 +12,29 @@ ROLES = {"flight": "recorder", "ground": "ground"}
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-def _tail(result, limit=18):
-    text = "\n".join(part.strip() for part in (result.stderr, result.stdout) if part and part.strip())
-    lines = text.splitlines()
-    return "\n".join(lines[-limit:]) if lines else f"Process exited with code {result.returncode}."
+_DIAGNOSTIC = re.compile(r"\b(?:cmake error\b|error(?:\s+[a-z]+\d+)?:|undefined reference\b)", re.I)
+
+
+def _failure_excerpt(result):
+    """Keep the first diagnostic and its context visible in the desktop window."""
+    def compact(lines):
+        return "\n".join(line if len(line) <= 240 else line[:239] + "…" for line in lines).strip()
+
+    fallback = []
+    for text in (result.stderr, result.stdout):
+        if not text or not text.strip():
+            continue
+        lines = text.strip().splitlines()
+        if not fallback:
+            fallback = lines[-5:]
+        for index, line in enumerate(lines):
+            match = _DIAGNOSTIC.search(line)
+            if match:
+                # A long path or command can precede the diagnostic on Windows.
+                start = max(0, match.start() - 100)
+                first = ("…" if start else "") + line[start:]
+                return compact([first, *lines[index + 1:index + 5]])
+    return compact(fallback) or f"Process exited with code {result.returncode}."
 
 
 def _newest(paths):
@@ -179,18 +199,18 @@ def build_project(root, role):
     if tools["python"]:
         configure_cmd.append(f"-DPython3_EXECUTABLE={tools['python']}")
 
-    run_kwargs = dict(cwd=root, env=tools["env"], capture_output=True, text=True, check=False)
+    run_kwargs = dict(cwd=root, env=tools["env"], capture_output=True, text=True, errors="replace", check=False)
     if _CREATE_NO_WINDOW:
         run_kwargs["creationflags"] = _CREATE_NO_WINDOW
 
     configured = subprocess.run(configure_cmd, **run_kwargs)
     if configured.returncode != 0:
-        raise RuntimeError(f"CMake configuration failed for {role}:\n{_tail(configured)}")
+        raise RuntimeError(f"CMake configuration failed for {role}:\n{_failure_excerpt(configured)}")
 
     jobs = str(min(6, max(1, os.cpu_count() or 2)))
     build_cmd = [tools["cmake"], "--build", str(build_dir), "--parallel", jobs, "--clean-first"]
     built = subprocess.run(build_cmd, **run_kwargs)
     if built.returncode != 0:
-        raise RuntimeError(f"Firmware build failed for {role}:\n{_tail(built)}")
+        raise RuntimeError(f"Firmware build failed for {role}:\n{_failure_excerpt(built)}")
 
     return firmware.package(role, build_dir, deploy_dir, expected_source=expected_source, source_root=root)

@@ -10,6 +10,7 @@ from tkinter import filedialog, ttk
 
 from firmware import SourceMismatch
 from package_files import default_folder, export_package, load_package
+from project_build import validate_project
 from usb_dialog import UsbUploadDialog
 
 
@@ -25,9 +26,20 @@ APP_DIR = (Path(sys.executable).resolve().parent if getattr(sys, "frozen", False
            else Path(__file__).resolve().parents[1])
 
 
+def is_complete_project(folder):
+    try:
+        validate_project(folder)
+    except ValueError:
+        return False
+    return True
+
+
 def nearby_project(location):
-    for candidate in (location, location.parent, location.parent.parent):
-        if (candidate / "Core/application.cmake").is_file() or (candidate / "build/deploy").is_dir():
+    for candidate in (location, *location.parents):
+        if (is_complete_project(candidate)
+                or (candidate / "output/Atlas-Startup-Kit.zip").is_file()
+                or any((default_folder(candidate, role, "folder") / "manifest.json").is_file()
+                       for role in BOARDS.values())):
             return candidate
     return location
 
@@ -205,33 +217,42 @@ class PackageManager:
                 if kit.is_file():
                     self.input_kind.set("Package ZIP")
                     self.locations[(None, "zip")] = str(kit)
-                elif ((self.project / "CMakeLists.txt").is_file()
-                      and (self.project / "Core/application.cmake").is_file()):
+                elif is_complete_project(self.project):
                     self.input_kind.set("Complete Project")
         self.select_input()
 
     def select_input(self):
         role, kind = self.key()
         self.review_button.configure(text="Build & review" if kind == "project" else "Review again")
+        if kind == "project":
+            self.path.set(str(self.project))
+            self.clear_review()
+            if is_complete_project(self.project):
+                self.title.set("Ready to build")
+                self.summary.set(f"Select Build & review to build the {self.board.get().lower()} package.")
+            else:
+                self.title.set("Choose a complete project")
+                self.summary.set("Use Browse to select the Atlas source repository folder.")
+            return
         default = "" if kind == "zip" else str(default_folder(self.project, role, kind))
-        self.path.set(str(self.project) if kind == "project" else self.locations.get(self.key(), default))
+        self.path.set(self.locations.get(self.key(), default))
         self.review()
 
-    def choose_project(self, preserve_input=False):
+    def choose_project(self):
         picked = filedialog.askdirectory(parent=self.window, title="Choose the Atlas project folder",
                                          initialdir=self.project, mustexist=True)
         if picked:
             self.project = Path(picked)
             self.project_text.set(str(self.project))
             self.locations.clear()
-            if preserve_input:
+            if self.key()[1] == "project":
                 self.select_input()
             else:
                 self.project_default()
 
     def browse(self):
         if self.key()[1] == "project":
-            self.choose_project(preserve_input=True)
+            self.choose_project()
             return
         if self.key()[1] == "zip":
             self.open_zip()
@@ -310,14 +331,17 @@ class PackageManager:
                 self.close()
         self.window.after(25, finish)
 
-    def review(self):
-        if self.busy:
-            return
+    def clear_review(self):
         self.package = self.saved = None
         self.digest.set("")
         self.table.delete(*self.table.get_children())
         self.feedback.set("")
         self.controls()
+
+    def review(self):
+        if self.busy:
+            return
+        self.clear_review()
         if not self.path.get():
             self.title.set("Choose a package ZIP")
             self.summary.set("Use Browse to open a board package or an Atlas startup kit.")

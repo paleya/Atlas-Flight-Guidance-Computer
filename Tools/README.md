@@ -4,7 +4,7 @@ The Windows Package Manager opens a board package, checks its contents, and lets
 
 ## Try an offline package review
 
-From the repository root on Windows, run the desktop app with Python 3.10 or newer and Tk.
+On Windows, double-click **Atlas Package Manager** in the repository root. If the executable is missing, the shortcut extracts the bundled Windows x64 ZIP before opening the app. To run the current source directly, use Python 3.10 or newer with Tk.
 
 ```powershell
 python Tools/package_manager.py

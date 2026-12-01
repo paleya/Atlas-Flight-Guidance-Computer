@@ -79,6 +79,30 @@ class UsbBench:
         return stack
 
 
+class BuildDiagnostics(unittest.TestCase):
+    def test_verbose_progress_keeps_the_first_compiler_error(self):
+        stdout = "\n".join(f"[{index}%] Compiling example.c" for index in range(100))
+        stderr = "example.c:7: error: missing declaration\n    example();\n    ^~~~~~~"
+        result = subprocess.CompletedProcess([], 2, stdout, stderr)
+        self.assertEqual(project_build._failure_excerpt(result), stderr)
+
+    def test_configure_and_windows_build_diagnostics_on_stdout(self):
+        for error in ("CMake Error at CMakeLists.txt:4 (message):\n  Missing example input",
+                      "example.c(7): fatal error C1083: Cannot open input file"):
+            with self.subTest(error=error):
+                result = subprocess.CompletedProcess([], 1, f"Preparing\n{error}\n", "Build stopped")
+                self.assertEqual(project_build._failure_excerpt(result), error)
+
+    def test_long_paths_and_empty_output(self):
+        long_error = "a" * 4000 + ": error: missing input " + "x" * 4000
+        result = subprocess.CompletedProcess([], 1, "", long_error)
+        summary = project_build._failure_excerpt(result)
+        self.assertIn("error: missing input", summary)
+        self.assertLessEqual(len(summary), 240)
+        result = subprocess.CompletedProcess([], 7, "", "")
+        self.assertIn("code 7", project_build._failure_excerpt(result))
+
+
 class DesktopPackages(unittest.TestCase):
     def setUp(self):
         temporary = TemporaryDirectory(prefix="atlas package test ")
@@ -363,7 +387,7 @@ class DesktopPackages(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "compiler error"):
                 files.load_package(project, "flight", "project", project)
 
-    def test_window_controls_export_reopen_reject_and_recover(self):
+    def open_window(self, project):
         try:
             import tkinter as tk
             import package_manager as desktop
@@ -374,7 +398,7 @@ class DesktopPackages(unittest.TestCase):
         except tk.TclError as error:
             self.skipTest(str(error))
         window.withdraw()
-        app = desktop.PackageManager(window, self.root)
+        app = desktop.PackageManager(window, project)
         self.addCleanup(app.close)
 
         def settle():
@@ -385,17 +409,87 @@ class DesktopPackages(unittest.TestCase):
                 window.update()
             self.assertFalse(app.busy)
 
-        def widgets(widget):
-            for child in widget.winfo_children():
-                yield child
-                yield from widgets(child)
-
-        combos = {str(w.cget("textvariable")): w for w in widgets(window) if w.winfo_class() == "TCombobox"}
         def select(variable, text):
-            combo = combos[str(variable)]
+            combo = next(widget for widget, _ in app.locked_widgets
+                         if widget.winfo_class() == "TCombobox"
+                         and str(widget.cget("textvariable")) == str(variable))
             combo.set(text)
             combo.event_generate("<<ComboboxSelected>>")
             settle()
+
+        return desktop, app, settle, select
+
+    def test_nearby_project_finds_the_closest_checkout_or_startup_kit(self):
+        try:
+            from package_manager import nearby_project
+        except ImportError as error:
+            self.skipTest(str(error))
+        checkout = self.root / "checkout"
+        (checkout / "Core").mkdir(parents=True)
+        for marker in ("CMakeLists.txt", "Core/application.cmake", "Core/arm.cmake"):
+            (checkout / marker).touch()
+        kit = checkout / "build/usb-dfu/deploy"
+        app = kit / "apps/extracted/Atlas-Package-Manager"
+        (app / "build/deploy").mkdir(parents=True)
+        self.assertEqual(nearby_project(app), checkout)
+
+        manifest = files.default_folder(kit, "ground", "folder") / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.touch()
+        self.assertEqual(nearby_project(app), kit)
+        manifest.unlink()
+        (kit / "output").mkdir()
+        (kit / "output/Atlas-Startup-Kit.zip").touch()
+        self.assertEqual(nearby_project(app), kit)
+
+    def test_complete_project_waits_for_review_and_preserves_the_chosen_folder(self):
+        checkout = self.root / "source checkout"
+        (checkout / "Core").mkdir(parents=True)
+        for marker in ("CMakeLists.txt", "Core/application.cmake", "Core/arm.cmake"):
+            (checkout / marker).touch()
+        desktop, app, settle, select = self.open_window(checkout)
+        with patch.object(desktop, "load_package", return_value=self.load("ground")) as load:
+            settle()
+            self.assertEqual(app.input_kind.get(), "Complete Project")
+            self.assertEqual(app.path.get(), str(checkout))
+            load.assert_not_called()
+            for choose, folder in ((app.choose_project, self.root), (app.browse, checkout)):
+                with patch.object(desktop.filedialog, "askdirectory", return_value=str(folder)):
+                    choose()
+                self.assertEqual(app.input_kind.get(), "Complete Project")
+                self.assertEqual(app.project_text.get(), str(folder))
+                self.assertEqual(app.path.get(), str(folder))
+            select(app.board, "Ground station")
+            load.assert_not_called()
+            app.review_button.invoke()
+            settle()
+            load.assert_called_once_with(checkout, "ground", "project", checkout)
+            self.assertTrue(app.digest.get())
+            self.assertTrue(app.zip_button.instate(("!disabled",)))
+
+            app.saved = self.root / "previous export"
+            select(app.board, "Flight computer")
+            self.assertEqual(load.call_count, 1)
+            self.assertIsNone(app.package)
+            self.assertIsNone(app.saved)
+            self.assertEqual(app.digest.get(), "")
+            self.assertEqual(app.table.get_children(), ())
+            for button in (app.zip_button, app.folder_button, app.upload_button, app.open_button):
+                self.assertTrue(button.instate(("disabled",)))
+
+            with patch.object(desktop.filedialog, "askdirectory", return_value=str(self.root)):
+                app.choose_project()
+            self.assertEqual(app.title.get(), "Choose a complete project")
+            select(app.input_kind, "Package folder")
+            self.assertEqual(load.call_count, 2)
+            self.assertTrue(app.digest.get())
+            select(app.input_kind, "Complete Project")
+            self.assertEqual(load.call_count, 2)
+            self.assertIsNone(app.package)
+            self.assertEqual(app.digest.get(), "")
+
+    def test_window_controls_export_reopen_reject_and_recover(self):
+        desktop, app, settle, select = self.open_window(self.root)
 
         def enabled(button):
             return button.instate(("!disabled",))

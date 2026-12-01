@@ -93,7 +93,7 @@ static const char *apply(const Command *c, Port p) {
         return mark_recovered() ? "OK" : "STATE";
     }
     if (c->action==CMD_PYRO_DISARM) return pyro_command(PYRO_CMD_DISARM,0,0,0);
-    if (c->action>=CMD_HIL_START && c->action<=CMD_HIL_TELEMETRY)
+    if (c->action>=CMD_HIL_START && c->action<=CMD_HIL_SCENARIO)
         return hil_request((HilOperation)(c->action-CMD_HIL_START),c->id,(uint32_t)c->value,c->args,index_for(p));
     if (hil_enabled() && c->action!=CMD_TIME && c->action!=CMD_PING &&
         c->action!=CMD_BEEP && c->action!=CMD_CAMERA) return "HIL_ACTIVE";
