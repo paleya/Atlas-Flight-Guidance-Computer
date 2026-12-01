@@ -26,8 +26,10 @@ static SemaphoreHandle_t observer_lock;
 static volatile Phase phase;
 static FlightMotion flight_motion;
 static LaunchWindow launch_window;
+#include "flight_sim.h"
 void submit_flight_motion(FlightMotion *m) {
     if (!m) return;
+    flight_sim_motion(m); /* Test images only: a simulated flight replaces the evidence. */
     launch_sample(&launch_window,m,current_phase()==ON_PAD);
     taskENTER_CRITICAL(); flight_motion=*m; taskEXIT_CRITICAL();
 }
@@ -151,6 +153,7 @@ void publish_pressure(Record *sample) {
     bool have_fix = read_latest(GNSS, &fix);
     taskENTER_CRITICAL(); observer.motion=flight_motion; taskEXIT_CRITICAL();
     uint64_t now = uptime_ms();
+    if (flight_sim_environment(now, &pa, &fix)) have_fix = true; /* Test images only. */
     bool valid = pa >= 10000 && pa <= 120000 && (!observer.have_sample || now > observer.last_ms);
     observer_sample(&observer, now, pa, have_imu ? &imu : NULL, have_fix ? &fix : NULL);
     sample->value[4] = (int32_t)observer.reference_pa;
@@ -166,6 +169,7 @@ void publish_pressure(Record *sample) {
     publish(sample);
     update_phase();
     xSemaphoreGive(observer_lock);
+    if (flight_sim_wants_pad()) mark_pad();
 }
 /* A silent pressure sensor must not stop the motion/GNSS apogee observer.
    Never republish the old pressure with a new timestamp. */

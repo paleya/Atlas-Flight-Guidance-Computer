@@ -116,6 +116,8 @@ bool command_parse(const char *p, Command *out) {
         action = CMD_SETUP;
     } else if (!strcmp(p, "PING")) {
         action = CMD_PING;
+    } else if (!strcmp(p, "FLIGHT_SIM")) {
+        action = CMD_FLIGHT_SIM;
     } else if (!strcmp(p, "RECOVER")) {
         action = CMD_RECOVER;
     } else if (!strncmp(p, "CAM,", 4)) {

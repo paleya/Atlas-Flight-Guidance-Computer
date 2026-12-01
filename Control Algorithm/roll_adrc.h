@@ -13,6 +13,14 @@
  * is for display only). true = stop the roll, then hold the reference angle. */
 void roll_adrc_init(RollController *controller, const RollConfig *config, bool closed_loop, bool angle_hold);
 void roll_adrc_step(RollController *controller, const RollInput *input);
+/* The law keeps one set of state. It belongs to the controller last given to roll_adrc_init();
+ * a step for any other controller holds neutral (configuration inhibit) until that controller
+ * is initialised again. The flight path re-initialises after a HIL session has used the law. */
+bool roll_adrc_owns(const RollController *controller);
+/* Height of the pad above mean sea level, added to the estimate's height above the pad for the
+ * CFD model. Unknown: the law holds neutral (model inhibit), as roll_step() does. A HIL session
+ * gives heights above mean sea level directly; roll_adrc_init() therefore sets "known, 0". */
+void roll_adrc_pad_msl(bool known, float pad_msl_m);
 /* Rate-only sessions: accept sample intervals up to 20 ms (a missed sample) instead of
  * inhibiting on any interval outside 0.5..1.5 ms. Cleared by roll_adrc_init(). */
 void roll_adrc_ride_through(bool enabled);

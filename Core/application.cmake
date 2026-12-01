@@ -11,7 +11,7 @@ set(units
     Sensors/environment.c Sensors/ms5611.c Sensors/ms5611_math.c Sensors/bno_reports.c
     Sensors/BNO085/atlas_bno085.c Sensors/BNO085/atlas_time.c Sensors/BNO085/SH2/sh2.c
     Sensors/BNO085/SH2/sh2_SensorValue.c Sensors/BNO085/SH2/sh2_util.c Sensors/BNO085/SH2/shtp.c
-    Sensors/neo_m9n.c Sensors/ubx.c "Flight State Control/phase.c" "Ground Station/bridge.c"
+    Sensors/neo_m9n.c Sensors/ubx.c "Flight State Control/phase.c" "Flight State Control/flight_sim.c" "Ground Station/bridge.c"
     "State Estimation/eskf.c" "State Estimation/navigation.c" "State Estimation/onboard.c"
     "State Estimation/replay_async.c"
     "State Estimation/kinematics.c"
@@ -50,6 +50,12 @@ target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_GROUND=$<STREQUA
 option(ATLAS_HIL_ADRC "HIL runs the ADRC roll law and a closed-loop synthetic plant" ON)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_HIL_ADRC=$<BOOL:${ATLAS_HIL_ADRC}>")
 # Standalone hand-roll demonstration: the session starts by itself at power-on. NOT FOR FLIGHT.
+# Flight roll control on the ADRC law with the measured servo directions; OFF keeps roll_step().
+option(ATLAS_FLIGHT_ADRC "Flight uses the ADRC roll law" ON)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_FLIGHT_ADRC=$<BOOL:${ATLAS_FLIGHT_ADRC}>")
+# On-board simulated flight for bench tests of the flight stages. NOT FOR FLIGHT.
+option(ATLAS_FLIGHT_SIM "FLIGHT_SIM command runs a simulated flight through the phase machine (not for flight)" OFF)
+target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_FLIGHT_SIM=$<BOOL:${ATLAS_FLIGHT_SIM}>")
 option(ATLAS_ROLL_DEMO "Start the ADRC roll demonstration by itself at power-on (not for flight)" OFF)
 target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE "ATLAS_ROLL_DEMO=$<BOOL:${ATLAS_ROLL_DEMO}>")
 target_compile_definitions(stm32cubemx INTERFACE HSE_VALUE=8000000UL)

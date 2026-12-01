@@ -13,6 +13,7 @@
 #include "pyro_service.h"
 #include "hil.h"
 #include "sensor_query.h"
+#include "flight_sim.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -110,6 +111,8 @@ static const char *apply(const Command *c, Port p) {
     switch (c->action) {
     case CMD_PING:
         return "OK";
+    case CMD_FLIGHT_SIM:
+        return flight_sim_request();
     case CMD_TIME:
         set_objective_time(c->value, p == PORT_USB ? 1 : 2, c->id);
         return "OK";

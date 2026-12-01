@@ -185,7 +185,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME runtime_fault_containment COMMAND storage_tests runtime-resilience)
     foreach(role IN ITEMS recorder ground)
         add_executable(${role}_link_tests Tests/test_link.c LoRa/link.c LoRa/commands.c LoRa/frame.c
-            LoRa/radio_status.c "Ground Station/bridge.c" Core/record.c Core/dfu.c Interface/camera.c
+            LoRa/radio_status.c "Ground Station/bridge.c" "Flight State Control/flight_sim.c" Core/record.c Core/dfu.c Interface/camera.c
             Sensors/sensor_query.c Sensors/diagnostics.c Sensors/stationary.c)
         target_include_directories(${role}_link_tests PRIVATE Core Interface LoRa Logging Sensors "Ground Station" "Flight State Control" "State Estimation" "Control Algorithm")
         target_include_directories(${role}_link_tests PRIVATE Tests/dfu_host Tests/serial_host Tests/host)

@@ -44,6 +44,14 @@ static uint32_t rate_count;
 void roll_adrc_rate_gain(float factor) {
     rate_gain = isfinite(factor) ? fminf(100.0f, fmaxf(0.1f, factor)) : 1.0f;
 }
+static const RollController *owner;
+bool roll_adrc_owns(const RollController *c) { return c && c == owner; }
+static bool pad_known = true;
+static float pad_msl;
+void roll_adrc_pad_msl(bool known, float pad_msl_m) {
+    pad_known = known && isfinite(pad_msl_m);
+    pad_msl = pad_known ? pad_msl_m : 0.0f;
+}
 static bool fixed_on;
 static float fixed_rad_s;
 void roll_adrc_rate_fixed(bool enabled, float rad_s) {
@@ -92,6 +100,8 @@ void roll_adrc_init(RollController *c, const RollConfig *cfg, bool closed_loop, 
     rate_gain = 1.0f;
     output_gain = 1.0f;
     fixed_on = false; fixed_rad_s = 0.0f;
+    owner = c;
+    pad_known = true; pad_msl = 0.0f;
     rate_sum = 0.0f; rate_count = 0;
     configured = roll_config_valid(cfg);
     if (configured) {
@@ -128,7 +138,8 @@ void roll_adrc_step(RollController *c, const RollInput *u) {
     valid = valid && isfinite(n) && n >= 1.0e-12f;
     if (!valid) inhibit |= ROLL_INHIBIT_ESTIMATE;
     if (!timing) inhibit |= ROLL_INHIBIT_TIME;
-    if (!configured) inhibit |= ROLL_INHIBIT_CONFIG;
+    if (!configured || c != owner) inhibit |= ROLL_INHIBIT_CONFIG;
+    if (!pad_known) inhibit |= ROLL_INHIBIT_MODEL;
     if (!c->have_reference) inhibit |= ROLL_INHIBIT_REFERENCE;
     if (u->use_flight_phase) o->phase = u->flight_phase;
     if (u->terminate) o->phase = ROLL_APOGEE_DESCENT;
@@ -165,7 +176,7 @@ void roll_adrc_step(RollController *c, const RollInput *u) {
     if (fixed_on) used = fixed_rad_s; /* Bench only: constant input, gyro ignored. */
     est.body_rate_rad_s[1] = used; /* Roll only: the other rates do not enter a roll-only law. */
     est.airspeed_m_s = speed;
-    est.altitude_msl_m = -u->state.p[2];
+    est.altitude_msl_m = pad_msl - u->state.p[2];
     est.airspeed_std_m_s = 1.0f; /* Scenario values: exact. */
     est.tilt_std_rad = 0.01f;
     est.valid = ATLAS_STATE_ATTITUDE | ATLAS_STATE_BODY_RATES | ATLAS_STATE_AIRSPEED | ATLAS_STATE_ALTITUDE;

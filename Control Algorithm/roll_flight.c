@@ -10,6 +10,22 @@
 #include <limits.h>
 #include <math.h>
 
+/* 1: flight uses the attitude + ADRC law with CFD allocation (roll_adrc.h), test-flight settings:
+ * stop the roll, disturbance cancelled, 10 deg limit. 0: roll_step(). */
+#ifndef ATLAS_FLIGHT_ADRC
+#define ATLAS_FLIGHT_ADRC 0
+#endif
+#ifndef ATLAS_FLIGHT_SIM
+#define ATLAS_FLIGHT_SIM 0
+#endif
+#if ATLAS_FLIGHT_ADRC
+#include "roll_adrc.h"
+static RollConfig flight_config;
+#endif
+#if ATLAS_FLIGHT_SIM
+#include "flight_sim.h"
+#include <string.h>
+#endif
 static RollController controller;
 static FinCfd model;
 static struct { unsigned channel; float angle; uint32_t until; bool pending; } bench;
@@ -32,7 +48,14 @@ void flight_roll_init(void) {
     for (unsigned i=0;i<4;i++) bench_angles[i]=0.0f;
     RollConfig cfg; roll_default_config(&cfg); cfd_defaults(&model);
     cfg.inverse=cfd_roll_inverse; cfg.model=&model;
+#if ATLAS_FLIGHT_ADRC
+    /* Measured on the rocket 2026-11-30 with a fixed +200 deg/s roll rate: every trailing edge
+     * swung counterclockwise seen from the nose (opposing), with -1 on all four channels. */
+    static const int direction[4]={-1,-1,-1,-1}; /* PCB PWM3, PWM4, PWM5, PWM6 */
+    cfg.fin_limit_rad=10.0f*ROLL_DEG;           /* Test flight: +-10 deg. */
+#else
     static const int direction[4]={0,0,0,0}; /* PCB PWM3, PWM4, PWM5, PWM6 */
+#endif
     for (unsigned i=0;i<4;i++) cfg.channel[i].direction=direction[i];
     /* Bench calibration point, in PCB PWM3,4,5,6 order:
      * cfg.channel[i].direction = +1 or -1 after verifying positive body-X roll.
@@ -40,7 +63,12 @@ void flight_roll_init(void) {
      * Flight and HIL share the approved neutral-relative mirrored CFD model.
      * Negative moment requests use the positive branch with the sign reversed.
      * Unknown burn time: constant 0.18 kg m^2, no invented burnout timer. */
+#if ATLAS_FLIGHT_ADRC
+    flight_config=cfg;
+    roll_adrc_init(&controller,&cfg,true,false);
+#else
     roll_init(&controller,&cfg);
+#endif
     servo_pwm_init(); servo_pwm_neutral();
 }
 void flight_roll_step(uint32_t sample_us) {
@@ -53,6 +81,32 @@ void flight_roll_step(uint32_t sample_us) {
     }
     /* Unaligned Calibration may still use explicit bench commands, but a
      * latched numerical/saturation/timing fault must revoke its old lease. */
+#if ATLAS_FLIGHT_ADRC
+    if (!roll_adrc_owns(&controller)) { /* A HIL session used the law: take it back for flight. */
+        bool had=controller.have_reference; float reference[4];
+        for (unsigned i=0;i<4;i++) reference[i]=controller.reference[i];
+        roll_adrc_init(&controller,&flight_config,true,false);
+        if (had) roll_set_reference(&controller,reference);
+    }
+#endif
+#if ATLAS_FLIGHT_SIM
+    {   /* Simulated flight: speed and height from the simulation, roll rate from the real gyro. */
+        float height,up;
+        if (flight_sim_control(&height,&up)) {
+            bool current=sample.time_us==sample_us && isfinite(sample.gyro_x_rad_s);
+            if (!sample.valid) { /* No estimate on the bench: nose up, gyro as measured. */
+                float pitch[3]={0.0f,ROLL_PI*0.5f,0.0f};
+                memset(&sample.state,0,sizeof sample.state);
+                eskf_exp(pitch,sample.state.q);
+                sample.axial_specific_force=0.0f;
+            }
+            sample.state.p[0]=sample.state.p[1]=0.0f; sample.state.p[2]=-height;
+            sample.state.v[0]=sample.state.v[1]=0.0f; sample.state.v[2]=-up;
+            sample.valid=current; sample.faulted=false;
+            sample.have_pad_msl=true; sample.pad_msl_m=(float)FLIGHT_SIM_PAD_MSL_M;
+        }
+    }
+#endif
     if (sample.faulted) flight_roll_fault();
     Phase phase=current_phase();
     if (sample.valid && phase==ON_PAD && !controller.have_reference)
@@ -65,7 +119,12 @@ void flight_roll_step(uint32_t sample_us) {
         .burnout=phase==COAST,.use_flight_phase=true,
         .flight_phase=phase==COAST ? ROLL_COAST : phase==BOOST ? ROLL_BOOST :
             (phase==CALIBRATION || phase==ON_PAD) ? ROLL_PAD : ROLL_APOGEE_DESCENT};
+#if ATLAS_FLIGHT_ADRC
+    roll_adrc_pad_msl(sample.have_pad_msl,sample.pad_msl_m);
+    roll_adrc_step(&controller,&input);
+#else
     roll_step(&controller,&input);
+#endif
     flight_actuator_service(sample_us);
 }
 void flight_actuator_service(uint32_t us) {
