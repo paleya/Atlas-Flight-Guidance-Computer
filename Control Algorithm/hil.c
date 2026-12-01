@@ -364,7 +364,9 @@ bool hil_ride_through(void) {
     return false;
 }
 void hil_fault(void) {
-    taskENTER_CRITICAL(); end(HIL_STOP_SENSOR); taskEXIT_CRITICAL();
+    /* Only an active session can be stopped by a sensor fault: a late fault report must not
+     * relabel a session that has already ended for another reason (timeout, operator). */
+    taskENTER_CRITICAL(); if (settings.enabled) end(HIL_STOP_SENSOR); taskEXIT_CRITICAL();
     roll_neutral(&controller,ROLL_INHIBIT_ESTIMATE);
 }
 bool hil_step(uint32_t us,const EstimatorControlSample *sample,const RollConfig *flight,RollOutput *out) {
