@@ -1,5 +1,0 @@
-C:\Users\Spencer\Desktop\Atlas Repository\Interface\pyro_service.c:13:6:pyro_hil_inhibit	8	static
-C:\Users\Spencer\Desktop\Atlas Repository\Interface\pyro_service.c:20:6:pyro_sense	16	static
-C:\Users\Spencer\Desktop\Atlas Repository\Interface\pyro_service.c:23:13:pyro_command	64	static
-C:\Users\Spencer\Desktop\Atlas Repository\Interface\pyro_service.c:50:6:pyro_service_poll	568	static
-C:\Users\Spencer\Desktop\Atlas Repository\Interface\pyro_service.c:87:6:PyroTask	8	static
