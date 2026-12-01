@@ -64,6 +64,14 @@ static void project(const float a[ESKF_N][ESKF_N], const float p[ESKF_N][ESKF_N]
         out[i][j]=out[j][i]=sum;
     }
 }
+/* Smallest pivot kept, and the most negative pivot repaired, as shares of that state's variance. */
+#ifndef ESKF_PIVOT_FLOOR
+#define ESKF_PIVOT_FLOOR 1.0e-4f
+#endif
+#ifndef ESKF_PIVOT_REPAIR
+#define ESKF_PIVOT_REPAIR 0.05f
+#endif
+uint32_t eskf_pivot_repairs; /* Count since power-on, for telemetry and tests. */
 static bool covariance_ok(float p[ESKF_N][ESKF_N], float l[ESKF_N][ESKF_N]) {
     for (unsigned i=0; i<ESKF_N; i++) {
         if (!(p[i][i] > 0.0f) || !isfinite(p[i][i])) return false;
@@ -78,8 +86,22 @@ static bool covariance_ok(float p[ESKF_N][ESKF_N], float l[ESKF_N][ESKF_N]) {
     for (unsigned i=0; i<ESKF_N; i++) for (unsigned j=0; j<=i; j++) {
         float sum=p[i][j];
         for (unsigned k=0; k<j; k++) sum-=l[i][k]*l[j][k];
-        if (!isfinite(sum) || (i==j && sum<=0.0f)) return false;
-        l[i][j]=i==j ? sqrtf(sum) : sum/l[j][j];
+        if (!isfinite(sum)) return false;
+        if (i==j) {
+            /* Without GNSS the horizontal position and velocity variances grow to 1e2..1e5 while
+             * the bias variances stay near 1e-7. That range is beyond binary32, so a state that
+             * is strongly correlated with the others can show a pivot a little below zero from
+             * rounding alone (seen at -2e-4 on a 0.03 variance, with the estimate still within
+             * a metre of truth). Such a pivot is raised to a small share of its own variance,
+             * which only adds uncertainty. A pivot further below zero is still a fault. */
+            float floor=ESKF_PIVOT_FLOOR*p[i][i];
+            if (sum<floor) {
+                if (sum< -ESKF_PIVOT_REPAIR*p[i][i]) return false;
+                p[i][i]+=floor-sum; sum=floor;
+                eskf_pivot_repairs++;
+            }
+            l[i][j]=sqrtf(sum);
+        } else l[i][j]=sum/l[j][j];
     }
     return true;
 }

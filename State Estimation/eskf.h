@@ -70,6 +70,8 @@ bool eskf_init(Eskf *filter, const EskfConfig *config);
 EskfResult eskf_align(Eskf *filter, EskfAlignment *alignment, const EskfImu *imu,
                       const float mag[3], float pressure_pa, float temperature_k);
 EskfResult eskf_predict(Eskf *filter, const EskfImu *imu);
+/* Times a rounding-level negative pivot of the covariance was raised instead of faulting (eskf.c). */
+extern uint32_t eskf_pivot_repairs;
 EskfResult eskf_baro(Eskf *filter, float pressure_pa);
 EskfResult eskf_mag(Eskf *filter, const float raw_body_ut[3]);
 EskfResult eskf_gnss(Eskf *filter, const float position[3], const float velocity[3],

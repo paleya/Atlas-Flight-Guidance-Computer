@@ -70,7 +70,8 @@ static void report_estimate(void) {
     flight_roll_report();
     uint32_t last[5]; estimator_last_fault(last);
     r=(Record){.kind=ESTIMATOR_TIMING,.value={(int32_t)s.worst_step_us,(int32_t)s.worst_replay_us,
-        (int32_t)last[4],(int32_t)last[0],(int32_t)last[1],(int32_t)last[2],(int32_t)last[3]}};
+        (int32_t)last[4],(int32_t)last[0],(int32_t)last[1],(int32_t)last[2],(int32_t)last[3],
+        (int32_t)eskf_pivot_repairs}};
     publish(&r);
 }
 static void poll_high_g(bool *available, SensorReadMode mode) {
