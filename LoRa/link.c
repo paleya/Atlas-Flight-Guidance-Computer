@@ -41,6 +41,11 @@ static struct {
 static unsigned next_reply[2][2], cursor[2];
 static uint32_t last_sent[2][KIND_COUNT], last_at[2][KIND_COUNT], lost_tx[2];
 static char encoded[LINE_CAPACITY], data[LINE_CAPACITY];
+/* Telemetry bytes per second offered to the radio in Calibration (see send_sample): under half
+ * of what the 57600 baud port can carry, so the modem's buffer stays empty and its
+ * return slots stay free for commands. */
+enum { PACE_BYTES_PER_S=2400 };
+static uint32_t pace_at, pace_credit;
 static unsigned index_for(Port p) {
     return p == PORT_USB ? 1 : 0;
 }
@@ -236,13 +241,34 @@ static void send_sample(Port p, uint32_t now) {
         return;
     }
     Phase phase = current_phase();
-    const Kind priority[]={HIL_STATUS,HIL_TELEMETRY,ROLL_CONTROL,SERVO_OUTPUT};
-    unsigned urgent=hil_enabled() ? 4u : 1u;
-    for (unsigned n = 0; n < KIND_COUNT+urgent; n++) {
-        Kind k=n<urgent ? priority[n] : (Kind)((cursor[ch]+n-urgent)%KIND_COUNT);
+    /* Sent ahead of the rotation: the HIL session's records, then (in Calibration) the status an
+     * operator needs before commanding anything. The rotation then gives every other record
+     * type its turn: a record sent from this list does not move the rotation's place. */
+    const Kind priority[]={HIL_STATUS,HIL_TELEMETRY,ROLL_CONTROL,SERVO_OUTPUT,PYRO_STATUS,FLIGHT_STATUS,HEALTH};
+    enum { SESSION_FIRST=1, STATUS_FIRST=4, FIRST=7 };
+    bool hil=hil_enabled();
+    /* In Calibration the radio is paced. Unpaced, the raw sensor records fill the link: the
+     * modem's buffer then delays every answer by more than a second and commands are lost.
+     * Flight phases already send few records and are not paced. */
+    bool paced=p==PORT_RADIO && !ATLAS_GROUND && phase==CALIBRATION;
+    if (paced) {
+        uint32_t elapsed=now-pace_at; pace_at=now;
+        if (elapsed>250u) elapsed=250u;
+        pace_credit+=elapsed*PACE_BYTES_PER_S;                 /* Byte-milliseconds. */
+        if (pace_credit>250u*PACE_BYTES_PER_S) pace_credit=250u*PACE_BYTES_PER_S;
+        if (pace_credit<250u*1000u) return;                   /* Not yet enough for a typical record (about 150 to 250 bytes). */
+    }
+    for (unsigned n = 0; n < KIND_COUNT+FIRST; n++) {
+        bool first=n<FIRST;
+        Kind k=first ? priority[n] : (Kind)((cursor[ch]+n-FIRST)%KIND_COUNT);
+        bool session=k==HIL_TELEMETRY || k==ROLL_CONTROL || k==SERVO_OUTPUT;
+        if (first && n>=SESSION_FIRST && n<STATUS_FIRST && !hil) continue;
+        if (first && n>=STATUS_FIRST && phase!=CALIBRATION) continue;
         unsigned period = interval(phase, k);
-        if (urgent==4 && k!=HIL_STATUS && k!=HIL_TELEMETRY && k!=ROLL_CONTROL && k!=SERVO_OUTPUT && period>1) period=1000;
-        if (urgent==4 && (k==HIL_TELEMETRY || k==ROLL_CONTROL || k==SERVO_OUTPUT)) period=200;
+        if (hil && k!=HIL_STATUS && !session && period>1) period=1000;
+        if (hil && session) period=200;
+        if (first && n>=STATUS_FIRST && period>1) period=1000;
+        if (paced && (k==HIL_STATUS || (hil && session))) period=400;
         if (!period || now - last_at[ch][k] < period) {
             continue;
         }
@@ -275,9 +301,10 @@ static void send_sample(Port p, uint32_t now) {
         }
         size_t size = frame_encode(data, encoded, sizeof encoded);
         if (size && serial_write(p, (uint8_t *)encoded, size)) {
-            cursor[ch] = (k + 1) % KIND_COUNT;
+            if (!first) cursor[ch] = (k + 1) % KIND_COUNT;
             last_at[ch][k] = now;
             last_sent[ch][k] = r.sequence;
+            if (paced) pace_credit-=(uint32_t)size*1000u<pace_credit ? (uint32_t)size*1000u : pace_credit;
         }
         break;
     }
