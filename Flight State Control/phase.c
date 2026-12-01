@@ -93,8 +93,20 @@ static bool stationary_fix(Observer *o, uint64_t t, const Record *fix) {
            read_u32le(p + 40) <= 5000 && read_u32le(p + 44) <= 8000 &&
            read_u32le(p + 68) <= 1000;
 }
+/* Stillness for landing, on raw IMU counts. The raw gyro carries each unit's rest offset: the
+ * flight unit reads 44 to 46 counts (about 3 deg/s) on its roll axis at rest (bench, 2026-11-30),
+ * which the +-40 count calibration limit of stationary_motion() never accepts, so Landed was
+ * never declared. Landing also needs a stationary GNSS fix and a 2.5 m height window held for
+ * 20 s, so the gyro only has to rule out tumbling: +-150 counts, about 10 deg/s. */
+static bool landed_still(const int32_t g[3], const int32_t a[3]) {
+    int64_t norm2 = 0;
+    for (unsigned i = 0; i < 3; i++) norm2 += (int64_t)a[i] * a[i];
+    if (norm2 < 1700LL * 1700 || norm2 > 2400LL * 2400) return false;
+    for (unsigned i = 0; i < 3; i++) if (g[i] < -150 || g[i] > 150) return false;
+    return true;
+}
 static bool landed(Observer *o, uint64_t t, double h, const Record *imu, const Record *fix) {
-    if (!recent(imu, IMU, t, 250) || !stationary_motion(imu->value + 1, imu->value + 4) ||
+    if (!recent(imu, IMU, t, 250) || !landed_still(imu->value + 1, imu->value + 4) ||
         !stationary_fix(o, t, fix)) {
         o->landing_window = false;
         return false;

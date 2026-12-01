@@ -57,6 +57,7 @@ int main(void) {
         /* Environment task, every pressure sample (50 Hz): the real sensors read a still bench. */
         int32_t pa=96677; Record fix={0}; bool have_fix=false;
         imu.uptime_ms=now_ms; imu.value[5]=-2049;
+        imu.value[1]=46; imu.value[2]=-3; /* The flight unit's real gyro at rest: 46 counts of offset on roll. */
         if (flight_sim_environment(now_ms,&pa,&fix)) have_fix=true;
         o.motion=flight_motion;
         Phase before=o.phase;

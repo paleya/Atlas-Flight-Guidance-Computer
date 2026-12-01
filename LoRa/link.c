@@ -214,6 +214,8 @@ static unsigned interval(Phase phase, Kind k) {
     if (phase == RECOVERED) {
         return 0;
     }
+    /* Test images, simulated flight only: the control records, to check the law in coast. */
+    if ((k==ROLL_CONTROL || k==SERVO_OUTPUT) && phase!=CALIBRATION && flight_sim_active()) return 200;
     if (k == GNSS) {
         return phase == LANDED ? 2000 : 200;
     }
