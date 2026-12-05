@@ -19,12 +19,13 @@ void AtlasAttitude_DefaultConfig(AtlasAttitudeConfig *c)
 {
     memset(c, 0, sizeof(*c));
     c->inertia_kg_m2[0] = 14.0f;  /* ESTIMATE (earlier airframe, burnout): measure before flight. */
-    c->inertia_kg_m2[1] = 0.08f;  /* ESTIMATE: roll. */
+    c->inertia_kg_m2[1] = 0.18f;  /* ESTIMATE: roll, the built rocket's (smichaelson/Atlas-Repository). */
     c->inertia_kg_m2[2] = 14.0f;
     c->roll_active = true;
     c->tilt_active = false;       /* Test flight: roll only. */
     c->roll_mode = ATLAS_ROLL_RATE_ZERO;
     c->k_roll_per_s = 2.0f;
+    c->roll_capture_rad_s = 0.2f;   /* ~11 deg/s: the spin is essentially stopped. */
     c->k_tilt_per_s = 1.5f;
     c->max_rate_cmd_rad_s[0] = c->max_rate_cmd_rad_s[2] = 0.5f;
     c->max_rate_cmd_rad_s[1] = 3.0f;
@@ -45,7 +46,7 @@ void AtlasAttitude_DefaultConfig(AtlasAttitudeConfig *c)
 bool AtlasAttitude_Init(AtlasAttitudeController *s, const AtlasAttitudeConfig *c)
 {
     memset(s, 0, sizeof(*s));
-    if (c == NULL || !(c->k_roll_per_s >= 0.0f) || !(c->k_tilt_per_s >= 0.0f) || !(c->max_disturbance_rad_s2 >= 0.0f) ||
+    if (c == NULL || !(c->k_roll_per_s >= 0.0f) || !(c->roll_capture_rad_s > 0.0f) || !(c->k_tilt_per_s >= 0.0f) || !(c->max_disturbance_rad_s2 >= 0.0f) ||
         !(c->tilt_full_roll_rad_s >= 0.0f) || !(c->tilt_zero_roll_rad_s > c->tilt_full_roll_rad_s))
         return false;
     for (unsigned i = 0U; i < 3U; ++i)
@@ -135,13 +136,22 @@ bool AtlasAttitude_Step(AtlasAttitudeController *s, const float q_body_to_enu[4]
     }
     if (c->roll_active && c->roll_mode == ATLAS_ROLL_ANGLE_HOLD)
     {
-        if (!s->have_roll_ref) { memcpy(s->roll_ref_enu, xb, sizeof(xb)); s->have_roll_ref = true; }
-        float cr[3];
-        att_cross(xb, s->roll_ref_enu, cr);
-        const float sn = cr[0] * nose[0] + cr[1] * nose[1] + cr[2] * nose[2];
-        const float cs = xb[0] * s->roll_ref_enu[0] + xb[1] * s->roll_ref_enu[1] + xb[2] * s->roll_ref_enu[2];
-        out->roll_error_rad = atan2f(sn, cs);
-        out->rate_cmd_rad_s[1] = att_limit(c->k_roll_per_s * out->roll_error_rad, c->max_rate_cmd_rad_s[1]);
+        /* Stop first: rate 0 until the spin is down, then capture and hold that angle. Capturing
+         * at activation instead would drive a spinning rocket back up to 180 deg (reverse spin). */
+        if (!s->have_roll_ref && fabsf(rate_rad_s[1]) <= c->roll_capture_rad_s)
+        {
+            memcpy(s->roll_ref_enu, xb, sizeof(xb));
+            s->have_roll_ref = true;
+        }
+        if (s->have_roll_ref)
+        {
+            float cr[3];
+            att_cross(xb, s->roll_ref_enu, cr);
+            const float sn = cr[0] * nose[0] + cr[1] * nose[1] + cr[2] * nose[2];
+            const float cs = xb[0] * s->roll_ref_enu[0] + xb[1] * s->roll_ref_enu[1] + xb[2] * s->roll_ref_enu[2];
+            out->roll_error_rad = atan2f(sn, cs);
+            out->rate_cmd_rad_s[1] = att_limit(c->k_roll_per_s * out->roll_error_rad, c->max_rate_cmd_rad_s[1]);
+        }
     }
 
     /* Applied angular acceleration from the applied moment: a = I^-1 (M - w x I w). */

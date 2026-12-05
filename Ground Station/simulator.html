@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Simulator mode · Atlas ground station</title>
+  <link rel="stylesheet" href="simulator.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <span class="wordmark">ATLAS</span>
+      <strong class="mode-name">Simulator mode</strong>
+      <a id="sim-exit" class="exit-button" href="./">Exit simulator</a>
+    </div>
+  </header>
+  <main>
+    <h1>Ground station simulator</h1>
+    <p class="intro">Both Atlas boards and all servo positions are virtual. You can also use this browser device’s tilt as an angle input. Exiting clears the session.</p>
+    <noscript>Enable JavaScript to run the simulator.</noscript>
+    <section class="devices" aria-label="Virtual devices">
+      <div><h2>Virtual ground station</h2><p id="sim-ground-state">Idle</p></div>
+      <div><h2>Virtual flight computer</h2><p id="sim-flight-state">Idle</p></div>
+    </section>
+
+    <section class="panel hil" aria-labelledby="hil-title">
+      <div class="hil-controls">
+        <h2 id="hil-title">Simulated HITL</h2>
+        <p>Compare an angle reference with the input and the reading received by the virtual ground station.</p>
+        <div class="scenario-fields">
+          <label>Angle input<select id="sim-input-source">
+            <option value="synthetic">Synthetic rotation</option><option value="orientation">Virtual BNO085 sensor</option>
+            <option value="device">This device’s tilt</option>
+          </select></label>
+          <label>Sensor condition<select id="sim-condition">
+            <option value="clean">Clean signal</option><option value="noise">Noise</option>
+            <option value="spikes">Intermittent spikes</option><option value="dropout">Dropouts</option>
+            <option value="mixed">Noise, spikes and dropouts</option>
+          </select></label>
+          <label>Reference profile<select id="sim-profile">
+            <option value="steady">Hold angle</option><option value="step">Repeating step</option>
+            <option value="ramp">Ramp up and down</option><option value="sine">Sine wave</option>
+          </select></label>
+          <label>Reference amplitude (°)<input type="number" id="sim-amplitude" min="-90" max="90" step="any" value="15" required></label>
+          <label>Cycle duration (s)<input type="number" id="sim-period" min="2" max="60" step="any" value="8" required></label>
+        </div>
+        <p id="sim-input-help" hidden>Set an inclination in <a href="#sensor-title">Individual sensor &amp; calibration</a>. The next sample uses that input.</p>
+        <p id="sim-tilt-help" hidden>Start the run, then tilt the device hosting this browser from side to side. A motion sensor and browser permission may be required.</p>
+        <details class="scenario-context" id="sim-context">
+          <summary>Assumed speed and altitude</summary>
+          <p>Optional fixed labels for comparing runs at the same assumed conditions.</p>
+          <div class="scenario-fields">
+            <label>Speed (m/s)<input type="number" id="sim-speed" min="0" step="any" placeholder="Optional"></label>
+            <label>Altitude MSL (m)<input type="number" id="sim-altitude" step="any" placeholder="Optional"></label>
+          </div>
+        </details>
+        <div class="actions">
+          <button type="button" id="sim-hil-start" class="primary" disabled>Start simulated HITL</button>
+          <button type="button" id="sim-hil-stop" disabled>Stop</button>
+        </div>
+        <p id="sim-hil-state" class="session-state" role="status">Idle</p>
+      </div>
+      <div class="trace">
+        <div class="trace-head"><h3>Angle history</h3><span id="sim-elapsed">0.0 s</span></div>
+        <div class="trace-key">
+          <span class="reference-key">Reference <strong id="sim-reference">—</strong></span>
+          <span class="input-key">Input <strong id="sim-input-angle">—</strong></span>
+          <span class="reading-key">Received <strong id="sim-attitude">—</strong></span>
+          <span class="median-key">3-sample median <strong id="sim-median">—</strong></span>
+        </div>
+        <canvas id="sim-trace" width="500" height="180" aria-label="Reference, input, received angle and three-sample median in degrees versus elapsed scenario time. Gaps indicate missing readings."></canvas>
+        <p class="signal-state" id="sim-signal">Waiting for a run</p>
+        <dl class="sample-counts">
+          <div><dt>Received</dt><dd id="sim-samples">0</dd></div>
+          <div><dt>Disturbed</dt><dd id="sim-disturbed">0</dd></div>
+          <div><dt>Missing</dt><dd id="sim-missing">0</dd></div>
+        </dl>
+        <p class="run-context" id="sim-run-context" hidden></p>
+      </div>
+    </section>
+
+    <div class="checks">
+      <section class="panel" aria-labelledby="servo-title">
+        <h2 id="servo-title">Individual servo</h2>
+        <label for="sim-servo">Virtual servo</label>
+        <select id="sim-servo">
+          <option value="A">Servo A</option><option value="B">Servo B</option>
+          <option value="C">Servo C</option><option value="D">Servo D</option>
+        </select>
+        <div class="range-head"><label for="sim-servo-position">Requested position</label>
+          <output id="sim-servo-request" for="sim-servo-position">0%</output></div>
+        <input id="sim-servo-position" type="range" min="-100" max="100" step="1" value="0">
+        <div class="scale" aria-hidden="true"><span>−100%</span><span>0%</span><span>+100%</span></div>
+        <div class="actions"><button type="button" id="sim-servo-apply" class="primary">Apply position</button></div>
+        <p id="sim-servo-result" class="result" role="status">Servo A · centered (0%)</p>
+      </section>
+
+      <section class="panel" aria-labelledby="sensor-title">
+        <h2 id="sensor-title">Individual sensor &amp; calibration</h2>
+        <label for="sim-sensor">Virtual sensor</label>
+        <select id="sim-sensor">
+          <option value="imu">LSM6DSV16B · IMU</option><option value="accel">ADXL375 · accelerometer</option>
+          <option value="mag">MMC5983MA · magnetometer</option><option value="baro">MS5611 · barometer</option>
+          <option value="orientation">BNO085 · orientation sensor</option><option value="gnss">NEO-M9N · GNSS receiver</option>
+          <option value="adc">ADC · analog input</option>
+        </select>
+        <label id="sim-sensor-input-label" for="sim-sensor-input">Virtual angular rate (°/s)</label>
+        <div class="input-row">
+          <input id="sim-sensor-input" type="number" step="any" required autocomplete="off" placeholder="Enter value">
+          <button type="button" id="sim-sensor-apply">Apply input</button>
+          <button type="button" id="sim-sensor-restore" disabled>Restore sample sequence</button>
+        </div>
+        <p id="sim-sensor-source" role="status">Input source · sample sequence</p>
+        <p>Calibration saves a sample from the active input source as this sensor’s reference.</p>
+        <div class="actions">
+          <button type="button" id="sim-sensor-read" class="primary">Read sensor</button>
+          <button type="button" id="sim-calibrate">Calibrate sensor</button>
+        </div>
+        <p id="sim-sensor-result" class="result" role="status">No sample yet</p>
+      </section>
+    </div>
+  </main>
+  <script type="module" src="simulator.mjs"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+sequence,uptime_ms,utc_ms,phase,record,measurements
+1,10,,calibration,boot,schema=1 role=0
+2,85,,calibration,devices,lsm6=0 adxl375=0 mmc5983=0 ms5611=0 bno085=0 gnss=0 adc=0
+3,100,,calibration,ms5611_prom,c0=0 c1=40127 c2=36924 c3=23317 c4=23282 c5=33464 c6=28312 c7=0
+4,120,,calibration,adxl375,ax_raw=0 ay_raw=-1 az_raw=20
+5,130,,calibration,mmc5983,mx_raw=133824 my_raw=131194 mz_raw=138241
+6,140,,calibration,mmc_temp,temp_raw=120
+7,160,,calibration,bno_accel,x_raw=4 y_raw=-7 z_raw=4096 quality=0 sensor_us=151000
+8,175,,calibration,bno_gyro,x_raw=1 y_raw=-2 z_raw=0 temp_raw=2500 quality=0 sensor_us=166000
+9,180,,calibration,bno_mag,x_raw=180 y_raw=-14 z_raw=420 quality=0 sensor_us=171000
+10,190,,calibration,bno_rotation,i_q14=0 j_q14=0 k_q14=0 real_q14=16384 quality=2 accuracy_mrad=90
+11,210,,calibration,adc,rail3v3=32758 rail8v4=53712 rail5v=49693 vin=32610 sense_supply=0 sense1=0 sense2=0 sense3=0 sense4=0 sense5=0 vrefint=24002 die_temp=14800
+12,215,,calibration,continuity,ch1=0 ch2=0 ch3=0 ch4=0 ch5=0
+13,250,,calibration,radio,local_rssi=164 remote_rssi=161 txbuf_pct=94 noise=24 remote_noise=25 rxerrors=0 fixed=0
+14,500,,calibration,ms5611,d1=9154229 d2=8569150 pressure_pa=101325 temp_centi_c=2007 reference_pa=101325 relative_mm=0 relative_valid=1
+15,510,,calibration,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+16,520,,calibration,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+17,530,,calibration,gnss,fix=0 ok=0 sv=0 lat_e7=450000000 lon_e7=-1199999992 msl_mm=100000 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=5012c019ea070b1400000007000000000000000000000000087479b88074d21a48e80100a0860100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+18,1000,,calibration,pps,edge=1 capture_us32=1000000
+19,1500,,calibration,ms5611,d1=9154491 d2=8569150 pressure_pa=101330 temp_centi_c=2007 reference_pa=101325 relative_mm=-416 relative_valid=1
+20,1510,,calibration,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+21,1520,,calibration,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+22,1530,,calibration,gnss,fix=3 ok=1 sv=12 lat_e7=450000007 lon_e7=-1199999996 msl_mm=100144 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=3816c019ea070b140000010700000000000000000301000c047479b88774d21ad8e8010030870100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+23,2000,,calibration,gyro_bias,gx_raw=0 gy_raw=0 gz_raw=0 samples=96
+24,2400,1795132802400,calibration,time,source=1 request=1
+25,2500,1795132802500,calibration,ms5611,d1=9154595 d2=8569150 pressure_pa=101332 temp_centi_c=2007 reference_pa=101325 relative_mm=-582 relative_valid=1
+26,2510,1795132802510,calibration,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+27,2520,1795132802520,calibration,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+28,2530,1795132802530,calibration,gnss,fix=3 ok=1 sv=12 lat_e7=450000007 lon_e7=-1200000003 msl_mm=100252 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=201ac019ea070b140000020700000000000000000301000cfd7379b88774d21a44e901009c870100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+29,3500,1795132803500,calibration,ms5611,d1=9154491 d2=8569150 pressure_pa=101330 temp_centi_c=2007 reference_pa=101325 relative_mm=-416 relative_valid=1
+30,3510,1795132803510,calibration,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+31,3520,1795132803520,calibration,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+32,3530,1795132803530,calibration,gnss,fix=3 ok=1 sv=12 lat_e7=450000001 lon_e7=-1200000008 msl_mm=100299 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=081ec019ea070b140000030700000000000000000301000cf87379b88174d21a73e90100cb870100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+33,4500,1795132804500,calibration,ms5611,d1=9154229 d2=8569150 pressure_pa=101325 temp_centi_c=2007 reference_pa=101325 relative_mm=0 relative_valid=1
+34,4510,1795132804510,calibration,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+35,4520,1795132804520,calibration,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+36,4530,1795132804530,calibration,gnss,fix=3 ok=1 sv=12 lat_e7=449999994 lon_e7=-1200000005 msl_mm=100273 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=f021c019ea070b140000040700000000000000000301000cfb7379b87a74d21a59e90100b1870100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+37,5500,1795132805500,on-pad,ms5611,d1=9153968 d2=8569150 pressure_pa=101320 temp_centi_c=2007 reference_pa=101325 relative_mm=416 relative_valid=1
+38,5510,1795132805510,on-pad,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+39,5520,1795132805520,on-pad,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+40,5530,1795132805530,on-pad,gnss,fix=3 ok=1 sv=12 lat_e7=449999992 lon_e7=-1199999998 msl_mm=100180 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=d825c019ea070b140000050700000000000000000301000c027479b87874d21afce8010054870100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+41,6500,1795132806500,on-pad,ms5611,d1=9153864 d2=8569150 pressure_pa=101318 temp_centi_c=2007 reference_pa=101325 relative_mm=582 relative_valid=1
+42,6510,1795132806510,on-pad,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+43,6520,1795132806520,on-pad,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+44,6530,1795132806530,on-pad,gnss,fix=3 ok=1 sv=12 lat_e7=449999998 lon_e7=-1199999992 msl_mm=100042 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=c029c019ea070b140000060700000000000000000301000c087479b87e74d21a72e80100ca860100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+45,7500,1795132807500,on-pad,ms5611,d1=9154020 d2=8569150 pressure_pa=101321 temp_centi_c=2007 reference_pa=101325 relative_mm=333 relative_valid=1
+46,7510,1795132807510,on-pad,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+47,7520,1795132807520,on-pad,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+48,7530,1795132807530,on-pad,gnss,fix=3 ok=1 sv=12 lat_e7=450000005 lon_e7=-1199999994 msl_mm=99895 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=a82dc019ea070b140000070700000000000000000301000c067479b88574d21adfe7010037860100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+49,8500,1795132808500,on-pad,ms5611,d1=9154282 d2=8569150 pressure_pa=101326 temp_centi_c=2007 reference_pa=101325 relative_mm=-83 relative_valid=1
+50,8510,1795132808510,on-pad,lsm6,temp_raw=256 gx_raw=-1 gy_raw=1 gz_raw=0 ax_raw=2 ay_raw=-3 az_raw=2048
+51,8520,1795132808520,on-pad,rails,vdda_mv=3301 rail3v3_mv=3300 rail8v4_mv=8401 rail5v_mv=5006 vin_mv=15001 sense_supply_mv=0 sense1_mv=0 sense2_mv=0 sense3_mv=0 sense4_mv=0 sense5_mv=0
+52,8530,1795132808530,on-pad,gnss,fix=3 ok=1 sv=12 lat_e7=450000008 lon_e7=-1200000001 msl_mm=99773 vn_mm_s=21 ve_mm_s=16 vd_mm_s=-5 pvt_hex=9031c019ea070b140000080700000000000000000301000cff7379b88874d21a65e70100bd850100e8030000dc0500001500000010000000fbffffff1a00000000a4380078000000400d03006f000000000000000000000000000000
+53,8600,1795132808600,on-pad,sd,online=1 file_no=0 file_bytes=8260 file_rows=52 last_seq=52 pending_rows=0 batch_bytes=770 sync_ms=4 peak_sync_ms=11

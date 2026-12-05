@@ -48,7 +48,8 @@ typedef struct
 typedef enum
 {
     ATLAS_ROLL_RATE_ZERO = 0,  /**< Stop the roll (test flight). */
-    ATLAS_ROLL_ANGLE_HOLD = 1  /**< Hold the roll angle captured at the first active step. */
+    ATLAS_ROLL_ANGLE_HOLD = 1  /**< Stop the roll first (rate 0), then hold the angle where it stopped:
+                                *   captured once |roll rate| <= roll_capture_rad_s, so no wind-back. */
 } AtlasRollMode;
 
 /** @brief Vehicle constants and gains. */
@@ -59,6 +60,7 @@ typedef struct
     bool tilt_active;            /**< Control pitch/yaw (test flight: false). */
     AtlasRollMode roll_mode;
     float k_roll_per_s;          /**< ANGLE_HOLD: roll angle error -> roll rate command. */
+    float roll_capture_rad_s;    /**< ANGLE_HOLD: the angle is captured once |roll rate| is this low. */
     float k_tilt_per_s;          /**< Tilt error -> pitch/yaw rate command. */
     float max_rate_cmd_rad_s[3]; /**< Rate command limits. */
     float wc_rad_s[3];           /**< ADRC controller bandwidth per axis. */

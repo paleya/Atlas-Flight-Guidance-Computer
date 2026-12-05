@@ -261,8 +261,22 @@ void AtlasFinControl_Step(AtlasFinControl *s, const AtlasStateEstimate *est, flo
         fin_pulses(s, out);
         return;
     }
-    memcpy(target, s->deflection_deg, sizeof(target));
-    out->saturated = fin_allocate(s, out->law.requested.moment_n_m, target);
+    if (!c->law.tilt_active)
+    {
+        /* Roll only: pure differential deflection. Every tab gets the same CFD angle (equal size;
+         * opposite fins therefore move opposite ways in body axes), each making a quarter of the
+         * roll moment. By symmetry the four tabs then cancel in pitch and yaw exactly. */
+        bool sat = false;
+        const float d = AtlasFinModel_DeflectionForRoll(&s->model, 0.25f * out->law.requested.moment_n_m[1],
+                                                        c->max_deflection_deg, &sat);
+        for (unsigned i = 0U; i < ATLAS_FIN_COUNT; ++i) target[i] = d;
+        out->saturated = sat;
+    }
+    else
+    {
+        memcpy(target, s->deflection_deg, sizeof(target));
+        out->saturated = fin_allocate(s, out->law.requested.moment_n_m, target);
+    }
     out->rate_limited = fin_slew(s, target, dt);
     fin_wrench(s, s->deflection_deg, &out->achieved, NULL);
     memcpy(s->applied_moment_n_m, out->achieved.moment_n_m, sizeof(s->applied_moment_n_m));

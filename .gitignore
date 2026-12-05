@@ -1,0 +1,6 @@
+/build/
+/output/Atlas-Package-Manager/
+__pycache__/
+*.pyc
+/Core/Board/build/
+/Core/Board/.mxproject
