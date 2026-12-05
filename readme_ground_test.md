@@ -24,4 +24,4 @@ Sensors ──► EKF ──► AtlasStateEstimate ──► attitude + ADRC ─
 
 Test flight configuration: **roll only** (stop the spin in coast); pitch/yaw is built, tested in simulation and on the bench, and switched off for flight.
 
-All code here is plain C11 (no HAL, RTOS or dynamic memory) and passes its host tests: `sh "Control Algorithm/tests/run_tests.sh"`. Until this repository has its own board platform, the flashable bench image is built from the original firmware (branch `fin-tab-control`, preset `FinGroundTest`), which compiles these same files.
+All code here is plain C11 (no HAL, RTOS or dynamic memory) and passes its host tests: `sh "Control Algorithm/tests/run_tests.sh"`. The board firmware for the flight computer and the ground station is now in this branch: start at [README.md](README.md). [`Control Algorithm/roll_adrc.c`](Control%20Algorithm/roll_adrc.c) connects the control files above to it. The firmware's own estimator is [`State Estimation/eskf.c`](State%20Estimation/eskf.c), and its flight stages are in [`Flight State Control/phase.c`](Flight%20State%20Control/phase.c).

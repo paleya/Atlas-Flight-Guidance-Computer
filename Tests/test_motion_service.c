@@ -61,6 +61,7 @@ void submit_flight_motion(FlightMotion *m) { (void)m; }
 void estimator_init(void) {}
 void estimator_gap(uint32_t n) { gaps+=n; fault_pending=true; }
 void estimator_timing(uint32_t us) { (void)us; }
+void estimator_last_fault(uint32_t out[5]) { for (unsigned i=0;i<5;i++) out[i]=0; }
 bool estimator_snapshot(EskfState *x,EstimatorStatus *s) {
     *x = (EskfState){.q={1,0,0,0}, .p={0,NAN,INFINITY}, .v={3000000,-1.25f,0}};
     *s = (EstimatorStatus){.valid=!archive_check && tick<200};

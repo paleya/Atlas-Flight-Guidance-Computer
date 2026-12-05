@@ -170,7 +170,7 @@ static void observations(void) {
         /* Fix loss, frozen epochs, rotation, drift and a stale IMU all veto landing. */
         fix.pvt[21] = t < 27000 ? 0 : 1;
         if (t >= 53000) put32(fix.pvt, t);
-        imu.value[1] = t >= 53000 && t < 78000 ? 100 : 0;
+        imu.value[1] = t >= 53000 && t < 78000 ? 300 : 0; /* Above the landed stillness limit of 150 counts (phase.c). */
         put32(fix.pvt + 28, t >= 78000 && t < 105000 ? t * 2 : 0);
         if (t == 119000) imu.uptime_ms -= 1000;
         observer_sample(&o, t, 101210, &imu, &fix);
