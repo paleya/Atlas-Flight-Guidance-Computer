@@ -291,24 +291,27 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
             - acceleration changes
             - gyroscopic orientation
             - state estimated velocity change */
-        if ()
+        if (o->filtered_valid) { // barometer
+            if (h > o->peak_m) o->peak_m=h;
+            else if(held(o, h < (o->peak_m - 1) && -o->smooth_vd < -0.5,t,500u)) o->phase=APOGEE;
+        }
     case APOGEE:
         // launch parachute
         o->phase=DESCENT;
-    case ASCENT: {
-        if (o->filtered_valid && h>o->peak_m) o->peak_m=h;
-        bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
-            gnss_vd>fmaxf(0.5f,2.0f*o->nav_speed_accuracy) &&
-            gnss_h+2.0f*o->nav_accuracy<o->gnss_peak_lower_m-0.5f &&
-            gnss_h+2.0f*o->nav_accuracy<o->descent_first_height-2.0f*o->descent_first_accuracy-0.5f;
-        bool baro_descent=o->filtered_valid && o->baro_rate<0.5f && h<o->peak_m-1.0;
-        bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
-        if (held(o,motion && o->smooth_vd>0.5f && o->smooth_ad> -2.0f && navigation_descent &&
-                 (quarantined || baro_descent),t,500u)) {
-            o->phase=DESCENT; o->landing_window=false;
-        }
-        break;
-    }
+    // case ASCENT: {
+    //     if (o->filtered_valid && h>o->peak_m) o->peak_m=h;
+    //     bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
+    //         gnss_vd>fmaxf(0.5f,2.0f*o->nav_speed_accuracy) &&
+    //         gnss_h+2.0f*o->nav_accuracy<o->gnss_peak_lower_m-0.5f &&
+    //         gnss_h+2.0f*o->nav_accuracy<o->descent_first_height-2.0f*o->descent_first_accuracy-0.5f;
+    //     bool baro_descent=o->filtered_valid && o->baro_rate<0.5f && h<o->peak_m-1.0;
+    //     bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
+    //     if (held(o,motion && o->smooth_vd>0.5f && o->smooth_ad> -2.0f && navigation_descent &&
+    //              (quarantined || baro_descent),t,500u)) {
+    //         o->phase=DESCENT; o->landing_window=false;
+    //     }
+    //     break;
+    // }
     case DESCENT:
         if (o->filtered_valid && landed(o,t,h,imu,gnss)) o->phase=LANDED;
         break;
