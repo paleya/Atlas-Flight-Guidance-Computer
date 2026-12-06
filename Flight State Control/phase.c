@@ -284,6 +284,17 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
                  o->smooth_vd< -3.0f && -o->smooth_vd<o->peak_speed-1.0f,t,150)) o->phase=COAST;
         break;
     case COAST:
+        /* switch to apogee when:
+            - rocket reaches max altitude
+                - barometric altitude doesn't increase
+                - GNSS altitude doesn't increase
+            - acceleration changes
+            - gyroscopic orientation
+            - state estimated velocity change */
+        if ()
+    case APOGEE:
+        // launch parachute
+        o->phase=DESCENT;
     case ASCENT: {
         if (o->filtered_valid && h>o->peak_m) o->peak_m=h;
         bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
