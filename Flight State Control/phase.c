@@ -293,29 +293,39 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
             - state estimated velocity change */
         
         // case 1: subsonic eskf + qualified baro
+        bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
         if (o->filtered_valid) {
             if (h > o->peak_m) o->peak_m=h;
-            else if(held(o, h < (o->peak_m - 2.5) && -o->smooth_vd < -0.5 && (-gnss_vd < 0 || !recent(gnss,GNSS,t,250)),
+            else if(held(o, !quarantined && h < (o->peak_m - 2.5) && -o->motion.velocity[2] < -0.5 && (-gnss_vd < 0 || !recent(gnss,GNSS,t,250)),
             t,450u)) o->phase=APOGEE;
         }
 
+        // case 3: gnss-lost + eskf + baro
+        bool gnss_lost = !recent(gnss, GNSS, t, 2000);
+        if(held(o, gnss_lost && -o->motion.velocity[2] < -0.5 && (-o->smooth_vd < -0.5), t, 600u)) {
+            o->phase=APOGEE;
+        }
 
         // case ?: lifted from case ASCENT
-        bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
+        /*bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
             gnss_vd>fmaxf(0.5f,2.0f*o->nav_speed_accuracy) &&
             gnss_h+2.0f*o->nav_accuracy<o->gnss_peak_lower_m-0.5f &&
             gnss_h+2.0f*o->nav_accuracy<o->descent_first_height-2.0f*o->descent_first_accuracy-0.5f;
         bool baro_descent=o->filtered_valid && o->baro_rate<0.5f && h<o->peak_m-1.0;
-        bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
         if (held(o,motion && o->smooth_vd>0.5f && o->smooth_ad> -2.0f && navigation_descent &&
                  (quarantined || baro_descent),t,500u)) {
             o->phase=APOGEE; o->landing_window=false;
-        }
+        }*/
 
-        // case 4: esk faulted fallback (coherent gnss descent or gnss lost with clear barometric descent)
-        bool gnss_lost = !recent(gnss, GNSS, t, 250);
+        // case 4: eskf faulted fallback (coherent gnss descent or gnss lost with clear barometric descent)
         if(held(o, !gnss_lost && -gnss_vd < -0.5 && (-o->smooth_vd < -0.5 || quarantined)
             || (gnss_lost && h < (o->peak_m) - 5), t, 800u)) {
+            o->phase=APOGEE;
+        }
+
+        // case 5: dual-outage inertial fallback
+        // we have quarantined and gnss_lost above already
+        if(held(o, gnss_lost && quarantined && o->motion.valid && -o->motion.velocity[2] < -5 && o->motion.nose_down >= 0, t, 1000u)) {
             o->phase=APOGEE;
         }
         
