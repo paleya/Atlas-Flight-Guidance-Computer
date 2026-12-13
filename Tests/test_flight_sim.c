@@ -20,7 +20,7 @@ bool pyro_hil_inhibit(bool on) { if (on && armed) return false; inhibited=on; re
 bool hil_enabled(void) { return session; }
 static const char *name(Phase p) {
     return p==CALIBRATION ? "calibration" : p==ON_PAD ? "on-pad" : p==BOOST ? "boost" : p==COAST ? "coast" :
-           p==ASCENT ? "ascent" : p==APOGEE ? "apogee" : p==DESCENT ? "descent" : p==LANDED ? "landed" : "other";
+           p==APOGEE ? "apogee" : p==DESCENT ? "descent" : p==LANDED ? "landed" : "other";
 }
 
 int main(void) {

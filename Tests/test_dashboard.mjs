@@ -4,7 +4,6 @@ import {readFileSync} from 'node:fs';
 import {bodySensorReadings} from '../Ground Station/body-axes.mjs';
 import {onboardMotion} from '../Ground Station/onboard.mjs';
 import {drawCharts} from '../Ground Station/plots.mjs';
-import {AscentReview, reviewedPhase} from '../Ground Station/ascent-review.mjs';
 import {crc, frame, header, parseRow, position, recorderFixIssue, Session, unframe} from '../Ground Station/protocol.mjs';
 
 assert.equal(crc('123456789'), 0x29b1);
@@ -147,28 +146,7 @@ assert.equal(late.lastFix.ms, 44000);
 assert.deepEqual(position(late.lastFix), {lat: 1, lon: 9, msl: 9, speed: null});
 assert.equal(late.latest.gnss, undefined);
 
-const speeds = [1, 3, 7, 12, 15, 16, 14, 10, 7, 3, 1];
-function reviewTrack(values, {complete = true, gap = false, bad = -1} = {}) {
-  const review = new AscentReview();
-  for (const [i, up] of values.entries()) {
-    const ms = (i + 1) * 500 + (gap && i > 3 ? 5000 : 0);
-    review.add(parseRow([i + 1, ms, '', 'ascent', 'nav_track',
-      'fix=3 ok=' + Number(i !== bad) + ' lat_e7=0 lon_e7=0 vd_mm_s=' + Math.round(-1000*up)].join(',')));
-  }
-  if (complete) review.add(parseRow('99,20000,,descent,phase,current=4'));
-  return review.finish();
-}
-const split = reviewTrack(speeds);
-assert.equal(reviewedPhase({phase: 'ascent', ms: 500}, split), 'boost');
-assert.equal(reviewedPhase({phase: 'ascent', ms: 5500}, split), 'coast');
-assert.equal(reviewedPhase({phase: 'ascent', ms: 5500}, null), 'ascent');
-assert.equal(reviewedPhase({phase: 'descent', ms: 5500}, split), 'descent');
-assert.equal(reviewTrack(speeds, {complete: false}), null);
-assert.equal(reviewTrack(speeds, {gap: true}), null);
-assert.equal(reviewTrack(speeds, {bad: 4}), null);
-assert.equal(reviewTrack([1,1,1,1,90,1,1,1,1]), null);
-assert.equal(reviewTrack([1,3,9,12,12,5,2,1,12,12,5,3,1]), null);
-console.log('Completed-flight labels, ambiguous ascent, apogee event ordering and landing fix age passed.');
+console.log('Completed-flight labels, apogee event ordering and landing fix age passed.');
 
 function receiverRow(seq, ms, tow, {valid = true, day = 20, summary = ''} = {}) {
   const p = Buffer.from(lastGood.v.pvt_hex, 'hex');

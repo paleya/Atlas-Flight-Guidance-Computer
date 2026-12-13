@@ -1,7 +1,6 @@
 import {drawCharts} from './plots.mjs';
 import {bodySensorReadings} from './body-axes.mjs';
 import {motionSampleStatus, onboardMotion, pyroModes, pyroStages, continuityNames} from './onboard.mjs';
-import {AscentReview, reviewedPhase} from './ascent-review.mjs';
 import {atOrAfter, chartValue, estimateHeader, frame, header, parseEstimate, parseRow, position, recorderFixIssue, scaledScalar, Session, unframe} from './protocol.mjs';
 
 const $ = id => document.getElementById(id);
@@ -695,7 +694,7 @@ function render(force = false) {
   const elapsed = mode !== 'replay' && lastAdvance !== null ? now - lastAdvance : 0;
   const linkQuiet = live && lastRx !== null && now - lastRx > 6000;
   const t = (snap?.last.ms || 0) + elapsed, gnss = snap?.latest.estimate || snap?.latest.gnss;
-  const phase = recovered ? 'recovered' : reviewedPhase(snap?.last, session.ascentReview);
+  const phase = recovered ? 'recovered' : snap?.last.phase;
   const observing = (live || mode === 'replay') && phase !== 'recovered' && !!snap;
   const reason = observing ? gnssIssue(gnss, snap, t) : '';
   const fix = observing && !reason ? position(gnss) : null;
@@ -743,8 +742,6 @@ function render(force = false) {
   const pwmLabels = renderServoMount(snap?.latest.boot, live || (!snap && mode === 'idle'));
   const hil = renderHil(snap, t, now, live, phase, pwmLabels);
   $('clock').textContent = snap ? 'Uptime ' + uptime(snap.last.ms) : 'Uptime unavailable';
-  if (snap?.last.phase === 'ascent')
-    $('clock').textContent += phase !== 'ascent' ? ' · post-flight estimate' : ' · boost/coast unresolved';
   $('utc').textContent = snap?.last.utc ? 'Objective UTC ' + new Date(snap.last.utc).toISOString() :
                                           'Objective UTC unavailable';
   $('mode').className = 'mode ' + mode;
@@ -1093,15 +1090,12 @@ $('file').onchange = async e => {
   mode = 'loading';
   const loaded = new Session();
   const boots = [];
-  let review = new AscentReview();
   function finishBoot(boot) {
     boot.close();
-    boot.ascentReview = review.finish();
     boots.push(boot);
   }
   function restart(previous) {
     finishBoot(previous);
-    review = new AscentReview();
   }
   $('source').textContent = file.name;
   notice('');
@@ -1111,7 +1105,6 @@ $('file').onchange = async e => {
     let partial = '', skippingOversizedRow = false, first = true, estimateColumns = null;
     function reject(line) {
       loaded.rejectRow(estimateColumns ? null : line);
-      if (!estimateColumns) review.reject(line);
     }
     function row(line) {
       if (first) {
@@ -1128,7 +1121,6 @@ $('file').onchange = async e => {
       const r = estimateColumns ? parseEstimate(line, estimateColumns) : parseRow(line);
       if (r) {
         loaded.add(r, restart);
-        review.add(r);
       } else if (line.trim())
         reject(line);
     }

@@ -11,7 +11,7 @@ static void put(uint8_t *p,int32_t v) { for (unsigned b=0;b<4;b++) p[b]=(uint8_t
 static int pressure_at(double agl) { return (int)lround(101325.0*pow(1.0-agl/44330.0,1.0/0.19029496)); }
 static const char *name(Phase p) {
     return p==CALIBRATION ? "calibration" : p==ON_PAD ? "on-pad" : p==BOOST ? "boost" : p==COAST ? "coast" :
-           p==ASCENT ? "ascent" : p==APOGEE ? "apogee" : p==DESCENT ? "descent" : p==LANDED ? "landed" : "other";
+           p==APOGEE ? "apogee" : p==DESCENT ? "descent" : p==LANDED ? "landed" : "other";
 }
 
 int main(void) {

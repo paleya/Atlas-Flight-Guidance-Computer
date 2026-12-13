@@ -58,7 +58,7 @@ The checked-in [Windows desktop app](output/Atlas-Package-Manager-Windows-x64.zi
 
 ## Flight stages
 
-Atlas starts in Calibration. The recorder writes phase names into its records, and the dashboard uses those names when replaying a session. Eight live states span Calibration through Recovered. Older CSVs can use the single label `ascent` for Boost and Coast. The [flight software review](Docs/Flight-Software-Review.md) explains the states and points to subsequent revisions. Board-specific operating instructions are in the [flight startup guide](Docs/Flight-Computer-Startup.md) and [ground startup guide](Docs/Ground-Station-Startup.md).
+Atlas starts in Calibration. The recorder writes phase names into its records, and the dashboard uses those names when replaying a session. Eight live states span Calibration through Recovered. The [flight software review](Docs/Flight-Software-Review.md) explains the states and points to subsequent revisions. Board-specific operating instructions are in the [flight startup guide](Docs/Flight-Computer-Startup.md) and [ground startup guide](Docs/Ground-Station-Startup.md).
 
 ## Verification
 

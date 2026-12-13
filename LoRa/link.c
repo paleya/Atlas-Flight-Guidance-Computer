@@ -201,7 +201,7 @@ static void vehicle_command(Port p, const char *payload) {
     queue_frame(p, r->answer);
 }
 static bool airborne(Phase phase) {
-    return phase == ASCENT || phase == BOOST || phase == COAST || phase == APOGEE || phase == DESCENT;
+    return phase == BOOST || phase == COAST || phase == APOGEE || phase == DESCENT;
 }
 static void discard_partial(Port p, unsigned i) {
     if (input[i].collecting) input[i].errors++;

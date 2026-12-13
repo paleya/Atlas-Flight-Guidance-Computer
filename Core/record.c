@@ -77,7 +77,8 @@ static const Schema schema[KIND_COUNT] = {
     [LAST_LOCATION] = {"last_location", {"fix", "ok", "sv", "lat_e7", "lon_e7", "msl_mm", "fix_age_ms"}},
     [CALIBRATION_CHECK] = {"sensor_check", {"lsm6", "adxl375", "mmc5983", "ms5611", "bno085", "gnss"}}};
 
-static const char *const phases[] = {"calibration", "on-pad", "ascent",   "apogee",
+/* Indexed by stage ID. ID 2 is retired (record.h). */
+static const char *const phases[] = {"calibration", "on-pad", "unknown",  "apogee",
                                      "descent",     "landed", "recovered", "boost", "coast"};
 const char *phase_name(Phase phase) {
     return (unsigned)phase < sizeof phases / sizeof *phases ? phases[phase] : "unknown";

@@ -292,7 +292,7 @@ static void recorder_link(void) {
     feed(PORT_RADIO,"C1,105,PYRO_DISARM"); poll(1050);
     CHECK(!strcmp(cable[PORT_RADIO].output,"A1,105,OK") && pyro_requests==2);
 
-    phase = ASCENT;
+    phase = COAST;
     latest[GNSS] = (Record){.sequence = 30, .phase = phase, .kind = GNSS};
     latest[GNSS].pvt[20] = 3;
     latest[GNSS].pvt[21] = 1;
@@ -492,7 +492,7 @@ static void camera_link(bool toggle) {
     cam->blocked = false;
     poll(54);
     CHECK(!memcmp(cam->output, toggle ? shutter : start, sizeof start));
-    phase = ASCENT;
+    phase = COAST;
     poll(60);
     CHECK(!cam->output[0]);
     phase = DESCENT;

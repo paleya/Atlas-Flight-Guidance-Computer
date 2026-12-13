@@ -88,13 +88,13 @@ int main(void) {
     uint32_t us=2001u*3125u/3u;
     Record high={.kind=HIGH_G,.value={-408,0,20}};
     Record imu={.kind=IMU,.value={0,1,2,3,31500,0,2049}};
-    estimator_high_g(&high,us+50); estimator_step(&imu,us,ASCENT);
+    estimator_high_g(&high,us+50); estimator_step(&imu,us,COAST);
     EskfState x; EstimatorStatus s;
     CHECK(estimator_snapshot(&x,&s)); CHECK(x.v[0]>0.19f && !critical);
     estimator_gap(1); CHECK(!estimator_snapshot(&x,&s) && s.missed_samples==1);
     estimator_init(); align();
     /* A missing/stale high-g reading must not substitute clipped LSM data. */
-    estimator_step(&imu,us,ASCENT); CHECK(!estimator_snapshot(&x,&s));
+    estimator_step(&imu,us,COAST); CHECK(!estimator_snapshot(&x,&s));
     estimator_init(); align();
     uint8_t pvt[92]={0}; pvt[11]=7; pvt[20]=3; pvt[21]=1;
     put(pvt+28,450000000); put(pvt+24,(uint32_t)-1200000000); put(pvt+32,100000);
@@ -115,7 +115,7 @@ int main(void) {
     CHECK(estimator_control_sample(&control) && control.time_us==us && control.have_pad_msl);
     CHECK(s.origin_set && s.accepted[0]>0 && s.accepted[1]>0 && s.accepted[2]==1 && !s.replaying);
     estimator_init();
-    for (unsigned i=1;i<=2000;i++) { references(i*1000u); estimator_step(&imu,i*1000u,ASCENT); }
+    for (unsigned i=1;i<=2000;i++) { references(i*1000u); estimator_step(&imu,i*1000u,COAST); }
     CHECK(!estimator_snapshot(&x,&s) && !s.aligned);
     estimator_bench_mode(true); align_phase(CALIBRATION);
     CHECK(estimator_control_sample(&control) && !control.have_pad_msl);

@@ -4,7 +4,6 @@ station.mjs
 protocol.mjs
 plots.mjs
 body-axes.mjs
-ascent-review.mjs
 onboard.mjs
 simulator.html
 simulator.css

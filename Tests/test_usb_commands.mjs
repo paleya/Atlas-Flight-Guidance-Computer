@@ -484,9 +484,9 @@ await openCsv('trusted-pressure-height.csv', csvHeader +
   '1,100,,coast,ms5611,relative_mm=99000 relative_valid=1 filtered_mm=88000 filtered_valid=1 pressure_trusted=1\n');
 assert.equal(byId('alt').textContent, '88.0');
 for (const [i, up] of [1,3,7,12,15,16,14,10,7,3,1].entries())
-  flight.push([i+3, 2000+i*600, "", "ascent", "nav_track",
+  flight.push([i+3, 2000+i*600, "", i < 6 ? "boost" : "coast", "nav_track",
     "fix=3 ok=1 lat_e7=0 lon_e7=0 vd_mm_s=" + (-1000*up)].join(","));
-flight.push("14,8400,,apogee,phase,previous=2 current=3",
+flight.push("14,8400,,apogee,phase,previous=8 current=3",
             "15,8400,,apogee,apogee_report,peak_relative_mm=80000 velocity_valid=0 fix_age_ms=-1",
             "16,8400,,descent,phase,previous=3 current=4", "17,40000,,landed,phase,previous=4 current=5",
             "18,50000,,recovered,phase,previous=5 current=6");
@@ -496,8 +496,6 @@ for (let i = 0; i <= Number(byId("scrub").max); i++) {
   byId("scrub").value = String(i);
   byId("scrub").oninput();
   stages.add(byId("phase").textContent);
-  if (["Boost", "Coast"].includes(byId("phase").textContent))
-    assert.match(byId("clock").textContent, /post-flight estimate/);
 }
 for (const stage of ["Calibration", "On-Pad", "Boost", "Coast", "Apogee", "Descent", "Landed", "Recovered"])
   assert.ok(stages.has(stage), stage);
@@ -562,17 +560,16 @@ await byId('connect').onclick();
 console.log('CSV replay survives USB teardown and live charts include interleaved measurements.');
 
 for (const measurements of ['pvt_hex=ab', 'pvt_hex=' + 'a'.repeat(3200)]) {
-  const ascent = [1,3,7,12,15,16,14,10,7,3,1].map((up, i) =>
-    [i * 2 + 1, 2000 + i * 600, '', 'ascent', 'nav_track',
+  const rows = [1,3,7,12,15,16,14,10,7,3,1].map((up, i) =>
+    [i * 2 + 1, 2000 + i * 600, '', 'coast', 'nav_track',
       'fix=3 ok=1 lat_e7=0 lon_e7=0 vd_mm_s=' + (-1000 * up)].join(','));
-  ascent.splice(5, 0, '10,4650,,ascent,gnss,' + measurements);
-  ascent.push('23,9000,,descent,phase,previous=2 current=4');
-  await openCsv('damaged-ascent.csv', csvHeader + ascent.join('\n') + '\n');
+  rows.splice(5, 0, '10,4650,,coast,gnss,' + measurements);
+  rows.push('23,9000,,descent,phase,previous=8 current=4');
+  await openCsv('damaged-row.csv', csvHeader + rows.join('\n') + '\n');
   assert.equal(byId('quality').textContent, '1 rejected record');
   byId('scrub').value = '2';
   byId('scrub').oninput();
-  assert.equal(byId('phase').textContent, 'Ascent');
-  assert.match(byId('clock').textContent, /boost\/coast unresolved/);
+  assert.equal(byId('phase').textContent, 'Coast');
 }
 
 await openCsv('G0000000.CSV', csvHeader + [

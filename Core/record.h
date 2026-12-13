@@ -3,8 +3,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Preserve schema-1 event IDs. ASCENT means the recorder could not distinguish boost from coast. */
-typedef enum { CALIBRATION, ON_PAD, ASCENT, APOGEE, DESCENT, LANDED, RECOVERED, BOOST, COAST } Phase;
+/* Stage IDs are written into logs and telemetry: never renumber or reuse them.
+ * ID 2 is retired. Older recorders wrote it as one "ascent" stage; the ascent is now
+ * BOOST then COAST. */
+typedef enum {
+    CALIBRATION = 0, ON_PAD = 1, APOGEE = 3, DESCENT = 4, LANDED = 5, RECOVERED = 6,
+    BOOST = 7, COAST = 8
+} Phase;
 /* Device IDs are also the order of the fields in DEVICES records. */
 typedef enum { DEV_LSM = 1, DEV_ADXL, DEV_MMC, DEV_MS, DEV_BNO, DEV_GNSS, DEV_ADC } Device;
 typedef enum {

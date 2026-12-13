@@ -133,7 +133,7 @@ static void update_phase(void) {
     }
     /* Keep transitions ordered with sensor publication and the final SD queue check. */
     taskENTER_CRITICAL();
-    if ((phase==ASCENT || phase==COAST) && observer.phase == DESCENT) {
+    if (phase==COAST && observer.phase == DESCENT) {
         publish_phase(APOGEE);
         Record report;
         apogee_report(&report, observer.peak_m, uptime_ms(),
@@ -175,7 +175,7 @@ void publish_pressure(Record *sample) {
    Never republish the old pressure with a new timestamp. */
 static void observe_pressure_outage(void) {
     Phase stage = current_phase();
-    if (stage != BOOST && stage != COAST && stage != ASCENT && stage != DESCENT) return;
+    if (stage != BOOST && stage != COAST && stage != DESCENT) return;
     xSemaphoreTake(observer_lock, portMAX_DELAY);
     uint64_t now = uptime_ms();
     Record pressure, imu, fix;

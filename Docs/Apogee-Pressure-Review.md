@@ -18,7 +18,7 @@ flight. In the pressure-excluded ballistic tests below, confirmation occurs
 
 ## What confirms apogee
 
-The observer can confirm from Coast or the legacy Ascent state. Navigation uses
+The observer confirms from Coast. Navigation uses
 North-East-Down: upward velocity has negative `vD`, downward velocity positive.
 Horizontal velocity is absent from the apogee decision.
 
