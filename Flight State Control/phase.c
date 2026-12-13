@@ -18,6 +18,22 @@ static bool held(Observer *o,bool evidence,uint64_t now,unsigned duration) {
     if (!o->candidate) { o->candidate=true; o->candidate_since=now; }
     return now-o->candidate_since>=duration;
 }
+/* Same rule as held(), on a timer of its own: true once `evidence` has been true on every
+ * call for `duration` ms. held() keeps one timer for the whole machine, so it suits a stage
+ * that asks one question. A stage with several alternatives gives each its own timer:
+ *
+ *     bool a=held_on(&o->apogee_hold[0],first_case,t,450u);
+ *     bool b=held_on(&o->apogee_hold[1],second_case,t,600u);
+ *     if (a || b) o->phase=DESCENT;
+ *
+ * Call every timer on every sample, and store the results before combining them: a timer
+ * that is skipped (inside an else, or after || has already succeeded) keeps an old start
+ * time and can fire late. Put each validity check inside the evidence itself. */
+static inline bool held_on(Hold *h,bool evidence,uint64_t now,unsigned duration) {
+    if (!evidence) { h->running=false; return false; }
+    if (!h->running) { h->running=true; h->since=now; }
+    return now-h->since>=duration;
+}
 
 static int32_t filtered_pressure(const Observer *o) {
     int32_t a = o->pressures[0], b = o->pressures[1], c = o->pressures[2];
@@ -328,7 +344,7 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
         if(held(o, gnss_lost && quarantined && o->motion.valid && -o->motion.velocity[2] < -5 && o->motion.nose_down >= 0, t, 1000u)) {
             o->phase=APOGEE;
         }
-        
+        break;
     case APOGEE:
         // launch parachute
         o->phase=DESCENT;
@@ -337,6 +353,9 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
         break;
     default: break;
     }
-    if (before!=o->phase) { o->votes=0; o->candidate=false; }
+    if (before!=o->phase) {
+        o->votes=0; o->candidate=false;
+        for (unsigned i=0;i<APOGEE_HOLDS;i++) o->apogee_hold[i].running=false;
+    }
     return before!=o->phase;
 }

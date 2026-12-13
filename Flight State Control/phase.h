@@ -8,6 +8,10 @@ typedef struct {
 } FlightMotion;
 typedef struct { uint64_t start_ms,last_ms,launch_ms; bool pending,seen; } LaunchWindow;
 void launch_sample(LaunchWindow *window, FlightMotion *motion, bool on_pad);
+/* One hold timer: "has this evidence been true without a break, and since when".
+ * Each apogee case in COAST owns one, so a case that is false cannot restart another's. */
+typedef struct { bool running; uint64_t since; } Hold;
+enum { APOGEE_HOLDS = 4 }; /* Raise this when a case is added. */
 /* Multisensor state machine. Apogee is emitted on entry to descent. */
 typedef struct {
     Phase phase;
@@ -36,6 +40,7 @@ typedef struct {
     unsigned descent_epochs;
     float nav_height, nav_vd, nav_accuracy, nav_speed_accuracy, gnss_peak_lower_m;
     float descent_first_height, descent_first_accuracy;
+    Hold apogee_hold[APOGEE_HOLDS]; /* held_on() timers; cleared on every stage change. */
 } Observer;
 void observer_init(Observer *o);
 bool observer_pad(Observer *o);
