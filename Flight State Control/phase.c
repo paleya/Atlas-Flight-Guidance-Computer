@@ -18,22 +18,6 @@ static bool held(Observer *o,bool evidence,uint64_t now,unsigned duration) {
     if (!o->candidate) { o->candidate=true; o->candidate_since=now; }
     return now-o->candidate_since>=duration;
 }
-/* Same rule as held(), on a timer of its own: true once `evidence` has been true on every
- * call for `duration` ms. held() keeps one timer for the whole machine, so it suits a stage
- * that asks one question. A stage with several alternatives gives each its own timer:
- *
- *     bool a=held_on(&o->apogee_hold[0],first_case,t,450u);
- *     bool b=held_on(&o->apogee_hold[1],second_case,t,600u);
- *     if (a || b) o->phase=DESCENT;
- *
- * Call every timer on every sample, and store the results before combining them: a timer
- * that is skipped (inside an else, or after || has already succeeded) keeps an old start
- * time and can fire late. Put each validity check inside the evidence itself. */
-static inline bool held_on(Hold *h,bool evidence,uint64_t now,unsigned duration) {
-    if (!evidence) { h->running=false; return false; }
-    if (!h->running) { h->running=true; h->since=now; }
-    return now-h->since>=duration;
-}
 
 static int32_t filtered_pressure(const Observer *o) {
     int32_t a = o->pressures[0], b = o->pressures[1], c = o->pressures[2];
@@ -300,51 +284,47 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
                  o->smooth_vd< -3.0f && -o->smooth_vd<o->peak_speed-1.0f,t,150)) o->phase=COAST;
         break;
     case COAST:
-        /* switch to apogee when:
-            - rocket reaches max altitude
-                - barometric altitude doesn't increase
-                - GNSS altitude doesn't increase
-            - acceleration changes
-            - gyroscopic orientation
-            - state estimated velocity change */
-        
-        // case 1: subsonic eskf + qualified baro
-        bool quarantined=!o->pressure_trusted || !o->baro_trends_valid;
-        if (o->filtered_valid) {
-            if (h > o->peak_m) o->peak_m=h;
-            else if(held(o, !quarantined && h < (o->peak_m - 2.5) && -o->motion.velocity[2] < -0.5 && (-gnss_vd < 0 || !recent(gnss,GNSS,t,250)),
-            t,450u)) o->phase=APOGEE;
-        }
-
-        // case 3: gnss-lost + eskf + baro
+        bool quarantined = !o->pressure_trusted || !o->baro_trends_valid;
         bool gnss_lost = !recent(gnss, GNSS, t, 2000);
-        if(held(o, gnss_lost && -o->motion.velocity[2] < -0.5 && (-o->smooth_vd < -0.5), t, 600u)) {
-            o->phase=APOGEE;
-        }
 
-        // case ?: lifted from case ASCENT
-        /*bool navigation_descent=fix && o->descent_epochs>=3 && t-o->descent_first_ms>=200u &&
-            gnss_vd>fmaxf(0.5f,2.0f*o->nav_speed_accuracy) &&
-            gnss_h+2.0f*o->nav_accuracy<o->gnss_peak_lower_m-0.5f &&
-            gnss_h+2.0f*o->nav_accuracy<o->descent_first_height-2.0f*o->descent_first_accuracy-0.5f;
-        bool baro_descent=o->filtered_valid && o->baro_rate<0.5f && h<o->peak_m-1.0;
-        if (held(o,motion && o->smooth_vd>0.5f && o->smooth_ad> -2.0f && navigation_descent &&
-                 (quarantined || baro_descent),t,500u)) {
-            o->phase=APOGEE; o->landing_window=false;
-        }*/
+        // Case 1: Subsonic ESKF + qualified baro
+        bool baro_apogee = held_on(
+            &o->apogee_hold[0], motion && o->filtered_valid && !quarantined
+            && h < o->peak_m - 2.5 && -o->motion.velocity[2] < -0.5
+            && (-gnss_vd < 0 || !recent(gnss, GNSS, t, 250)),
+            t, 450u
+        );
 
-        // case 4: eskf faulted fallback (coherent gnss descent or gnss lost with clear barometric descent)
-        if(held(o, !gnss_lost && -gnss_vd < -0.5 && (-o->smooth_vd < -0.5 || quarantined)
-            || (gnss_lost && h < (o->peak_m) - 5), t, 800u)) {
-            o->phase=APOGEE;
-        }
+        // Case 3: GNSS lost + ESKF + Baro
+        bool eskf_apogee = held_on(
+            &o->apogee_hold[1], gnss_lost && motion
+            && -o->motion.velocity[2] < -0.5
+            && -o->smooth_vd < -0.5,
+            t, 600u
+        );
 
-        // case 5: dual-outage inertial fallback
-        // we have quarantined and gnss_lost above already
-        if(held(o, gnss_lost && quarantined && o->motion.valid && -o->motion.velocity[2] < -5 && o->motion.nose_down >= 0, t, 1000u)) {
-            o->phase=APOGEE;
+        // Case 4: ESKF faulted fallback
+        bool fallback_apogee = held_on(
+            &o->apogee_hold[2], (!gnss_lost && fix && -gnss_vd < -0.5
+            && (-o->smooth_vd < -0.5 || quarantined)) ||
+            (gnss_lost && o->filtered_valid && h < o->peak_m - 5.0),
+            t, 800u
+        );
+
+        // Case 5: Dual-outage inertial fallback
+        bool inertial_apogee = held_on(
+            &o->apogee_hold[3], gnss_lost && quarantined && motion &&
+            -o->motion.velocity[2] < -5.0 && o->motion.nose_down >= 0,
+            t, 1000u
+        );
+
+        if (baro_apogee || eskf_apogee ||
+            fallback_apogee || inertial_apogee) {
+            o->phase = APOGEE;
+            o->landing_window = false;
         }
         break;
+        
     case APOGEE:
         // launch parachute
         o->phase=DESCENT;
@@ -353,9 +333,6 @@ bool observer_sample(Observer *o, uint64_t t, int32_t p, const Record *imu, cons
         break;
     default: break;
     }
-    if (before!=o->phase) {
-        o->votes=0; o->candidate=false;
-        for (unsigned i=0;i<APOGEE_HOLDS;i++) o->apogee_hold[i].running=false;
-    }
+    if (before!=o->phase) { o->votes=0; o->candidate=false; }
     return before!=o->phase;
 }
